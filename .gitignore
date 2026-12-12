@@ -1,0 +1,14 @@
+# build output and binaries (published as release assets)
+wii_module/build/
+release/
+pc_app/*.dll
+pc_app/*.lib
+pc_app/*.exp
+*.spec
+__pycache__/
+*.pyc
+# local backups of SD-card files
+sd_backup/
+# local toolchain
+tools/
+pc_app/native/build/
