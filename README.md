@@ -39,7 +39,8 @@ Casual (softcore) mode only. RetroAchievements doesn't recognise WiiRA as an app
 
 ## Install
 
-Download `RAWIFI.app` and `WiiRA.exe` from the [latest release](../../releases).
+Download `RAWIFI.zip` and `WiiRA.exe` from the [latest release](../../releases), and unzip
+`RAWIFI.app` into a `release\` folder inside this repo's folder.
 
 1. Back up the SD card's `apps\d2x-cios-installer` folder.
 2. Add the WiiRA cIOS to the installer. From this repo's folder, with the SD card in the PC
