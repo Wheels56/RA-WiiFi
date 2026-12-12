@@ -30,8 +30,8 @@
  * the game frame instead of blocking the module (the spike's "prod" shape:
  * ~60 us of thread time per frame). 0 = blocking round trip like EXI —
  * the A/B fallback if the pipelining ever misbehaves. */
-/* RA_LINK_NET (WiiRA Wi-Fi build): the link is net_link.c, TCP over the
- * Wii's own Wi-Fi to the WiiRA PC app. It implements usb_link.h, so the
+/* RA_LINK_NET (RA-WiiFi Wi-Fi build): the link is net_link.c, TCP over the
+ * Wii's own Wi-Fi to the RA-WiiFi PC app. It implements usb_link.h, so the
  * build is a USB build in every other respect (pipelined snapshots). */
 #ifndef RA_LINK_NET
 #define RA_LINK_NET  0

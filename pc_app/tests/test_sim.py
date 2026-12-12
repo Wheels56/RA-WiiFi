@@ -1,4 +1,4 @@
-"""End-to-end test of the WiiRA PC app without a Wii or the internet.
+"""End-to-end test of the RA-WiiFi PC app without a Wii or the internet.
 
 A simulated Wii speaks the module's side of the protocol exactly as wii_module/source/main.c and
 net_link.c do (hello, IDENTIFY, watchlist chunks with CRC, empty chain table, snapshots, refetch

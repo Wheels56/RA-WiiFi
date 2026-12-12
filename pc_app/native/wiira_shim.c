@@ -1,5 +1,5 @@
 /*
- * wiira_shim.c — the C side of the WiiRA PC app, built into wiira_rc.dll with rcheevos.
+ * wiira_shim.c — the C side of the RA-WiiFi PC app, built into wiira_rc.dll with rcheevos.
  *
  * Python does the networking and the protocol; this keeps the per-frame work in C:
  *   - a cache of the Wii's memory, filled from each snapshot (one byte per watched address);

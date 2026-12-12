@@ -1,4 +1,4 @@
-"""Build the SD-card files that install the WiiRA cIOS with the d2x cIOS Installer.
+"""Build the SD-card files that install the RA-WiiFi cIOS with the d2x cIOS Installer.
 
 Adds one cIOS group, "d2x-v11-beta3-ra": base IOS56 with the normal d2x-v11-beta3 modules plus
 RAWIFI.app (the RetroAchievements module with the Wi-Fi link). Every group already in the
@@ -45,7 +45,7 @@ def make_ciosmaps(xml: str) -> str:
     base_block = f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}{int(m.group(4)) + 1}{m.group(5)}{body}{m.group(7)}"
     version = re.search(r'<ciosgroup name="d2x-v11-beta3" version="(\d+)"', xml).group(1)
     group = (f'\t<ciosgroup name="{GROUP}" version="{version}" basescount="1">' + LF
-             + "\t\t<!-- WiiRA: d2x-v11-beta3 base 56 + RetroAchievements over Wi-Fi module -->" + LF
+             + "\t\t<!-- RA-WiiFi: d2x-v11-beta3 base 56 + RetroAchievements over Wi-Fi module -->" + LF
              + "\t\t" + base_block + LF + "\t</ciosgroup>" + LF)
     count = int(re.search(r'ciosgroupscount="(\d+)"', xml).group(1))
     xml = xml.replace(f'ciosgroupscount="{count}"', f'ciosgroupscount="{count + 1}"', 1)

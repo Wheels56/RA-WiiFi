@@ -1,13 +1,13 @@
-"""WiiRA: RetroAchievements for a real Wii over Wi-Fi (prototype).
+"""RA-WiiFi: RetroAchievements for a real Wii over Wi-Fi (prototype).
 
 The Wii runs the wii-ra-adapter RA module with a Wi-Fi link (RAWIFI.app in a cIOS). This app is
 the other end, in place of the adapter's ESP32 board: it logs in to RetroAchievements, loads the
 game's achievements with rcheevos (wiira_rc.dll), tells the Wii which memory to send, and
 evaluates every snapshot it sends. Casual (softcore) mode only.
 
-Double-click WiiRA.exe (or run "python wiira.py" with no arguments): it signs you in the first
+Double-click RA-WiiFi.exe (or run "python wiira.py" with no arguments): it signs you in the first
 time, asks for a game's hash the first time you play it, then tracks achievements. Drop a Wii .iso
-onto WiiRA.exe to print its hash.
+onto RA-WiiFi.exe to print its hash.
 
 usage:
   python wiira.py login                    sign in once (saves a token, not your password)
@@ -36,10 +36,11 @@ VERSION = "0.1"
 UDP_PORT = 47830
 TCP_PORT = 47831
 HERE = Path(__file__).resolve().parent
-RES = Path(getattr(sys, "_MEIPASS", HERE))   # where wiira_rc.dll is (inside WiiRA.exe when built)
-APPDIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "WiiRA"
+RES = Path(getattr(sys, "_MEIPASS", HERE))   # where wiira_rc.dll is (inside RA-WiiFi.exe when built)
+APPDIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RA-WiiFi"
+OLD_APPDIR = APPDIR.parent / "WiiRA"   # before the rename: settings and logs move over once
 SETTINGS = APPDIR / "settings.json"
-USER_AGENT = f"WiiRA/{VERSION} (Windows) rcheevos/12.3"
+USER_AGENT = f"RA-WiiFi/{VERSION} (Windows) rcheevos/12.3"
 
 # ---- RA protocol (wii-ra-adapter main/gc_ra_protocol.h) ----------------------------------------
 MAGIC_REQ, MAGIC_RESP = 0x52, 0xAE
@@ -78,6 +79,12 @@ def open_log() -> None:
     _log_file = open(d / time.strftime("wiira-%Y-%m-%d.log"), "a", encoding="utf-8")
 
 
+def migrate_appdir() -> None:
+    if not APPDIR.exists() and OLD_APPDIR.is_dir():
+        import shutil
+        shutil.copytree(OLD_APPDIR, APPDIR)
+
+
 def load_settings() -> dict:
     try:
         return json.loads(SETTINGS.read_text(encoding="utf-8"))
@@ -93,9 +100,9 @@ def save_settings(s: dict) -> None:
 
 def ask_hash(gid: str) -> str:
     """Interactive: ask for a game's RetroAchievements hash and remember it."""
-    print(f"\nWiiRA needs a RetroAchievements hash for the game {gid}. On retroachievements.org, open")
+    print(f"\nRA-WiiFi needs a RetroAchievements hash for the game {gid}. On retroachievements.org, open")
     print("the game's page, then 'Supported Game Files', and copy the hash under 'supported' that")
-    print("matches your region. (Or drop the game's .iso on WiiRA.exe.)")
+    print("matches your region. (Or drop the game's .iso on RA-WiiFi.exe.)")
     while True:
         md5 = input(f"Hash for {gid} (32 characters, Enter to skip): ").strip().lower()
         if not md5:
@@ -396,7 +403,7 @@ class Session:
     def handshake(self) -> bool:
         hello = self.link.recv(15)
         if not hello or hello[:4] != b"WRA1" or len(hello) < 10:
-            log("The Wii didn't say hello; is it running the WiiRA module?")
+            log("The Wii didn't say hello; is it running the RA-WiiFi module?")
             return False
         gid = hello[4:10].decode("ascii", "replace")
         log(f"Wii connected, game ID {gid}")
@@ -426,7 +433,7 @@ class Session:
                 else:
                     self.settings["_skipped"] = gid   # don't ask again on every reconnect
             if not md5:
-                log(f"No RetroAchievements hash known for {gid}. Add it with: WiiRA.exe add-game {gid} <hash>")
+                log(f"No RetroAchievements hash known for {gid}. Add it with: RA-WiiFi.exe add-game {gid} <hash>")
                 self.link.send(b"ERR1unknown game")
                 return False
             log(f"Loading achievements for {gid} ({md5})...")
@@ -604,7 +611,7 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
     if not rc:
         return 1
     settings.pop("_loaded_id", None)
-    log("Looking for the Wii (start a game with the WiiRA cIOS)...")
+    log("Looking for the Wii (start a game with the RA-WiiFi cIOS)...")
     refused_since = 0.0
     while True:
         target = ip
@@ -646,7 +653,7 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
 
 def interactive() -> int:
     """Double-clicked: sign in if needed, then run; keep the window open on the way out."""
-    print(f"WiiRA {VERSION}: RetroAchievements for your Wii over Wi-Fi (casual mode)\n")
+    print(f"RA-WiiFi {VERSION}: RetroAchievements for your Wii over Wi-Fi (casual mode)\n")
     try:
         while not load_settings().get("token"):
             print("First, sign in to RetroAchievements (only a login token is kept).")
@@ -677,6 +684,7 @@ def drop_hash(path: str) -> int:
 
 
 def main(argv: list[str]) -> int:
+    migrate_appdir()
     if not argv:
         return interactive()
     if len(argv) == 1 and os.path.isfile(argv[0]):

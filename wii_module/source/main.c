@@ -1955,7 +1955,7 @@ static u32 ra_poll_thread(void *arg)
 	 * loop then runs on its 2-frame timer fallback with a wall-clock frame
 	 * clock. */
 #if RA_LINK_NET
-	/* WiiRA Wi-Fi build: USB Loader GX boots the game, so there is no
+	/* RA-WiiFi Wi-Fi build: USB Loader GX boots the game, so there is no
 	 * WiiFlow VBI hook or booter crumb to wait for. Go live once a real game
 	 * ID has sat at the start of MEM1 for 3 s (it reads as junk until the
 	 * game boots), plus 5 s for the game to settle. The main loop then runs

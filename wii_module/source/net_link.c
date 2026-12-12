@@ -4,7 +4,7 @@
  * Drop-in replacement for usb_link.c: the same five functions (ra_usb_init,
  * ra_usb_xfer, ra_usb_post, ra_usb_reap, ra_usb_posted), so main.c runs the
  * RA protocol unchanged, including the pipelined snapshot path. Instead of a
- * USB cable to an ESP32, the other end is the WiiRA PC app over TCP, which
+ * USB cable to an ESP32, the other end is the RA-WiiFi PC app over TCP, which
  * answers every request exactly as the ESP32's USB link does (ra_usb_link.cpp
  * in wii-ra-adapter): one reply per request, in order, byte for byte.
  *

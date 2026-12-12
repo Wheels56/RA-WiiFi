@@ -1,4 +1,4 @@
-# WiiRA: RetroAchievements on a real Wii over Wi-Fi (prototype)
+# RA-WiiFi: RetroAchievements on a real Wii over Wi-Fi (prototype)
 
 A Wi-Fi version of odelot's [wii-ra-adapter](https://github.com/odelot/wii-ra-adapter). That
 project plugs an ESP32 board into the Wii's USB port and the board talks to RetroAchievements.
@@ -8,7 +8,7 @@ Here the Wii's own Wi-Fi talks to an app on a Windows PC instead, so no extra ha
 loaded from USB Loader GX: the set loads, memory is tracked, and a real achievement unlocked and
 reached the RetroAchievements server. Expect rough edges; see [Known issues](#known-issues).
 
-Casual (softcore) mode only. RetroAchievements doesn't recognise WiiRA as an approved emulator
+Casual (softcore) mode only. RetroAchievements doesn't recognise RA-WiiFi as an approved emulator
 (it shows an "Unknown Emulator" notice), so hardcore unlocks aren't possible.
 
 ## How it works
@@ -22,7 +22,7 @@ Casual (softcore) mode only. RetroAchievements doesn't recognise WiiRA as an app
     memory sizes).
 
   It runs inside a cIOS built from d2x-v11-beta3, base 56, plus `RAWIFI.app`.
-- **PC:** `WiiRA.exe` (`pc_app/wiira.py`) does the ESP32's job. It signs in to RetroAchievements,
+- **PC:** `RA-WiiFi.exe` (`pc_app/wiira.py`) does the ESP32's job. It signs in to RetroAchievements,
   loads the game's set with [rcheevos](https://github.com/RetroAchievements/rcheevos), tells the
   Wii which memory to send, and checks every snapshot. Pointer chains are followed by growing the
   watch list as pointers resolve.
@@ -39,11 +39,11 @@ Casual (softcore) mode only. RetroAchievements doesn't recognise WiiRA as an app
 
 ## Install
 
-Download `RAWIFI.zip` and `WiiRA.exe` from the [latest release](../../releases), and unzip
+Download `RAWIFI.zip` and `RA-WiiFi.exe` from the [latest release](../../releases), and unzip
 `RAWIFI.app` into a `release\` folder inside this repo's folder.
 
 1. Back up the SD card's `apps\d2x-cios-installer` folder.
-2. Add the WiiRA cIOS to the installer. From this repo's folder, with the SD card in the PC
+2. Add the RA-WiiFi cIOS to the installer. From this repo's folder, with the SD card in the PC
    (`D:` here) and `RAWIFI.app` in `release\`:
    ```
    python installer\make_installer.py D:\apps\d2x-cios-installer\ciosmaps.xml D:\apps\d2x-cios-installer\d2x-v11-beta3
@@ -61,8 +61,8 @@ Download `RAWIFI.zip` and `WiiRA.exe` from the [latest release](../../releases),
 
 ## Use
 
-1. Double-click `WiiRA.exe`. The first time, it asks you to sign in to RetroAchievements. Only a
-   login token is saved, in `%APPDATA%\WiiRA\settings.json`; your password is not.
+1. Double-click `RA-WiiFi.exe`. The first time, it asks you to sign in to RetroAchievements. Only a
+   login token is saved, in `%APPDATA%\RA-WiiFi\settings.json`; your password is not.
 2. Start the game from USB Loader GX. The disc-slot light shows the module's progress:
    1. **on, and stays on:** the module is running and waiting for the game;
    2. **off, then one short blip:** the game was detected;
@@ -70,9 +70,9 @@ Download `RAWIFI.zip` and `WiiRA.exe` from the [latest release](../../releases),
 3. The first time you play a game, the app asks for its RetroAchievements hash. Copy it from the
    **supported** list on the game's "Supported Game Files" page, for your region. If the hash
    loads no achievements, the app says so and asks again. You can also drop a Wii `.iso` onto
-   `WiiRA.exe` to get its hash (`.wbfs` isn't supported).
+   `RA-WiiFi.exe` to get its hash (`.wbfs` isn't supported).
 4. Play. Unlocks show in the window, and the disc-slot light pulses three times. Logs are in
-   `%APPDATA%\WiiRA\logs`.
+   `%APPDATA%\RA-WiiFi\logs`.
 
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
 `hash FILE.iso` and `run --ip ADDRESS`.
@@ -100,7 +100,7 @@ python wii_module\build.py               # -> release\RAWIFI.app (needs arm-none
 python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>
 python pc_app\native\build_dll.py        # -> pc_app\wiira_rc.dll (Visual Studio + clang-cl)
 python pc_app\tests\test_sim.py          # simulated Wii + fake RetroAchievements server
-python -m PyInstaller --onefile --console --name WiiRA --add-binary "pc_app\wiira_rc.dll;." --distpath release pc_app\wiira.py
+python -m PyInstaller --onefile --console --name RA-WiiFi --add-binary "pc_app\wiira_rc.dll;." --distpath release pc_app\wiira.py
 ```
 
 The module was built with Arm GNU Toolchain 13.3 (arm-none-eabi).
@@ -115,6 +115,6 @@ over USB.
 
 - [wii-ra-adapter](https://github.com/odelot/wii-ra-adapter) and its
   [d2x-cios fork](https://github.com/odelot/d2x-cios) by odelot: the RetroAchievements module,
-  protocol and rcheevos fork (GPLv3; versions in `wii_module/UPSTREAM.txt`). WiiRA is GPLv3 too.
+  protocol and rcheevos fork (GPLv3; versions in `wii_module/UPSTREAM.txt`). RA-WiiFi is GPLv3 too.
 - d2x cIOS and cios-lib: davebaol, Waninkoko and others (GPLv2+).
 - [rcheevos](https://github.com/RetroAchievements/rcheevos): RetroAchievements (MIT).
