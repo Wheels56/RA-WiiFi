@@ -1,17 +1,30 @@
-# RA-WiiFi: RetroAchievements on a real Wii over Wi-Fi (prototype)
+# RA-WiiFi: RetroAchievements on a real Wii (prototype)
 
-A Wi-Fi version of odelot's [wii-ra-adapter](https://github.com/odelot/wii-ra-adapter). That
-project plugs an ESP32 board into the Wii's USB port and the board talks to RetroAchievements.
-Here the Wii's own Wi-Fi talks to an app on a Windows PC instead, so no extra hardware is needed.
+RetroAchievements on a real Wii, based on odelot's
+[wii-ra-adapter](https://github.com/odelot/wii-ra-adapter). That project plugs an ESP32 board into
+the Wii's USB port and the board talks to RetroAchievements. RA-WiiFi needs no extra hardware, and
+comes in two forms:
 
-**Status: early prototype.** Tested on one Wii with LEGO Star Wars: The Complete Saga (USA),
-loaded from USB Loader GX: the set loads, memory is tracked, and a real achievement unlocked and
-reached the RetroAchievements server. Expect rough edges; see [Known issues](#known-issues).
+- **Wii-only (v1.0.0, recommended):** the cIOS module talks to RetroAchievements itself over the
+  Wii's Wi-Fi. A Homebrew Channel app handles sign-in and game hashes. No PC needed. See
+  [Wii-only mode](#wii-only-mode-no-pc).
+- **PC app (v0.1.0):** the Wii's Wi-Fi sends game memory to an app on a Windows PC, which does
+  the RetroAchievements work.
+
+The name comes from the first release, the PC-app version, which replaced the adapter's USB cable
+with the Wii's Wi-Fi. The Wii-only version is newer, and it still uses the Wii's Wi-Fi: only the
+PC is gone.
+
+![RetroAchievements profile showing LEGO Star Wars: The Complete Saga on Wii, with the rich presence "On Real Hardware!"](docs/on_real_hardware.png)
+
+**Status: prototype.** Both forms are tested on one Wii with LEGO Star Wars: The Complete Saga
+(USA), loaded from USB Loader GX: the set loads, memory is tracked, and unlocks reach the
+RetroAchievements server. Expect rough edges; see [Known issues](#known-issues).
 
 Casual (softcore) mode only. RetroAchievements doesn't recognise RA-WiiFi as an approved emulator
 (it shows an "Unknown Emulator" notice), so hardcore unlocks aren't possible.
 
-## How it works
+## How it works (PC-app version)
 
 - **Wii:** the wii-ra-adapter `ra-module` from odelot's d2x cIOS fork, with:
   - `wii_module/source/net_link.c`: a Wi-Fi link in place of `usb_link.c`. It implements the same
@@ -27,7 +40,7 @@ Casual (softcore) mode only. RetroAchievements doesn't recognise RA-WiiFi as an 
   Wii which memory to send, and checks every snapshot. Pointer chains are followed by growing the
   watch list as pointers resolve.
 
-## What you need
+## What you need (PC-app version)
 
 - A Wii with the Homebrew Channel, the [d2x cIOS Installer](https://github.com/davebaol/d2x-cios)
   (v11 beta3) and USB Loader GX.
@@ -39,8 +52,10 @@ Casual (softcore) mode only. RetroAchievements doesn't recognise RA-WiiFi as an 
 
 ## Install
 
-Download `RAWIFI.zip` and `RA-WiiFi.exe` from the [latest release](../../releases), and unzip
-`RAWIFI.app` into a `release\` folder inside this repo's folder.
+These steps install the cIOS for either version. For the PC-app version, download `RAWIFI.zip` and
+`RA-WiiFi.exe` from [v0.1.0](../../releases/tag/v0.1.0). For the Wii-only version, download
+`RAWIFI_WiiOnly_v1.0.0.zip` from [v1.0.0](../../releases/tag/v1.0.0). Unzip `RAWIFI.app` into a
+`release\` folder inside this repo's folder.
 
 1. Back up the SD card's `apps\d2x-cios-installer` folder.
 2. Add the RA-WiiFi cIOS to the installer. From this repo's folder, with the SD card in the PC
@@ -59,7 +74,7 @@ Download `RAWIFI.zip` and `RA-WiiFi.exe` from the [latest release](../../release
      248–251).
 4. In USB Loader GX, set the game's **Game IOS** to that slot.
 
-## Use
+## Use (PC-app version)
 
 1. Double-click `RA-WiiFi.exe`. The first time, it asks you to sign in to RetroAchievements. Only a
    login token is saved, in `%APPDATA%\RA-WiiFi\settings.json`; your password is not.
@@ -79,19 +94,29 @@ From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-g
 
 ## Wii-only mode (no PC)
 
-Release v1.0.0 adds a module that talks to RetroAchievements by itself over the Wii's Wi-Fi
-(HTTPS with BearSSL), plus a Homebrew Channel app, **RA-WiiFi Hasher**:
+Release [v1.0.0](../../releases/tag/v1.0.0) adds a module that talks to RetroAchievements by
+itself over the Wii's Wi-Fi (HTTPS with BearSSL), plus a Homebrew Channel app,
+**RA-WiiFi Hasher**. What you need: a Wii with the Homebrew Channel, the d2x cIOS Installer and
+USB Loader GX, games in `sd:/wbfs`, a Wi-Fi connection set up in the Wii's settings, and a
+RetroAchievements account.
 
-1. Copy `apps/rawifi_hasher` to the SD card and run it from the Homebrew Channel.
+1. Unzip `RA-WiiFi_Hasher_v1.0.0.zip` onto the SD card (it adds `apps/rawifi_hasher`) and run
+   **RA-WiiFi Hasher** from the Homebrew Channel.
 2. Press **1** to sign in. Only the token RetroAchievements returns is saved (NAND:
    `/shared2/rawifi.usr`); the password is not kept.
 3. Press **A** to hash the games in `sd:/wbfs` (WBFS, split WBFS or ISO). The table goes to NAND
    (`/shared2/rawifi.txt`). Press **2** to check each game with RetroAchievements.
-4. Install the cIOS as in [Install](#install), using the release's Wii-only `RAWIFI.app`.
-5. Play. Adding a game later only needs another run of the hasher, not a reinstall.
+4. Install the cIOS as in [Install](#install), using the Wii-only `RAWIFI.app`, and set the game's
+   **Game IOS** in USB Loader GX to that slot.
+5. Play. The disc-slot light stays on while the module waits for a game, gives one long flash when
+   the achievements are loaded, and blinks fast for 3 s on each unlock. Your RetroAchievements
+   profile shows the game with "On Real Hardware!" as rich presence.
+
+Adding a game later only needs another run of the hasher, not a reinstall.
 
 The module holds no account details or game list. Unlocks are shown by the disc-slot LED (fast
-blinking for 3 s). It maps memory IOS leaves unused (about 2.9 MB) for the achievement data, so
+blinking for 3 s). Achievements you've already unlocked aren't loaded, to save memory. It maps
+memory IOS leaves unused (about 2.9 MB) for the achievement data, so
 even the largest Wii sets fit. Disc versions whose hash RetroAchievements doesn't list, or lists
 without achievements, are skipped. Softcore only for now.
 
@@ -100,6 +125,9 @@ Sources: `wii_module/wiionly` (module), `wii_hasher` (app; built with devkitPPC/
 `wii_hasher/wii_hash.py` (the same hash on a PC).
 
 ## Known issues
+
+These were found with the PC-app version; the Wii-only version hasn't been played for long enough
+to say whether the Wi-Fi drops affect it.
 
 - **Wi-Fi drops every 3 to 5 minutes.** The Wii's Wi-Fi goes unsteady and the connection closes.
   The module rebuilds its connection (and restarts Wi-Fi if it has to), and the app reconnects by
@@ -110,15 +138,18 @@ Sources: `wii_module/wiionly` (module), `wii_hasher` (app; built with devkitPPC/
 - **"First time" achievements** watch your save file change, so they can't unlock for things your
   save already has done. Use a new save slot for those.
 - **Exiting a game** hasn't been tested much. If it black-screens, hold the power button.
-- **Only one PC app per Wii.** The module always switches to the newest connection, so a second
-  app (or any other tool connecting to port 47831) takes over the link.
-- **No overlays:** no on-screen trophies, leaderboards or rich presence. The PC window shows
-  unlocks.
+- **Only one PC app per Wii** (PC-app version). The module always switches to the newest
+  connection, so a second app (or any other tool connecting to port 47831) takes over the link.
+- **No overlays:** no on-screen trophies or leaderboards. The PC window (PC-app version) or the
+  disc-slot light (Wii-only version) shows unlocks. The Wii-only version sets the rich presence
+  to "On Real Hardware!".
 
 ## Build
 
 ```
 python wii_module\build.py               # -> release\RAWIFI.app (needs arm-none-eabi GCC: set ARM_GCC)
+python wii_module\wiionly\build_wo.py --public   # -> release\wii_only_public\RAWIFI.app (Wii-only module)
+bash wii_hasher/build.sh                 # (in WSL/Linux, devkitPPC) -> release/sd_card/apps/rawifi_hasher
 python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>
 python pc_app\native\build_dll.py        # -> pc_app\wiira_rc.dll (Visual Studio + clang-cl)
 python pc_app\tests\test_sim.py          # simulated Wii + fake RetroAchievements server
@@ -127,7 +158,7 @@ python -m PyInstaller --onefile --console --name RA-WiiFi --add-binary "pc_app\w
 
 The module was built with Arm GNU Toolchain 13.3 (arm-none-eabi).
 
-## Network
+## Network (PC-app version)
 
 The PC app finds the Wii with a UDP broadcast on port 47830 and connects to it on TCP port 47831.
 Messages are a 2-byte big-endian length followed by the same bytes the original adapter sends
