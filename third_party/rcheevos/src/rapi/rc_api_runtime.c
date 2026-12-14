@@ -466,6 +466,12 @@ static int rc_api_process_fetch_game_sets_achievement_sets(rc_api_fetch_game_set
       subset_fields[5].array_size * (80 - sizeof(rc_api_achievement_definition_t));
     len += (subset_fields[6].value_end - subset_fields[6].value_start) - /* leaderboards */
       subset_fields[6].array_size * (60 - sizeof(rc_api_leaderboard_definition_t));
+#ifdef RC_JSON_INPLACE
+    /* RA-WiiFi: strings stay in the response body (rc_json_get_string), so only
+     * the definition structs need room; the estimate above assumes copies. */
+    len = subset_fields[5].array_size * sizeof(rc_api_achievement_definition_t) +
+      subset_fields[6].array_size * sizeof(rc_api_leaderboard_definition_t) + 64;
+#endif
 
     rc_buffer_reserve(&response->response.buffer, len);
     /* end estimation */

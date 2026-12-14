@@ -1,5 +1,10 @@
 #include "rc_client_internal.h"
 
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+/* provided by the app: the trigger it parsed for token "<n>", or NULL */
+rc_trigger_t* rc_client_preparsed_trigger(const char* token);
+#endif
+
 #include "rc_api_info.h"
 #include "rc_api_runtime.h"
 #include "rc_api_user.h"
@@ -2064,6 +2069,15 @@ static void rc_client_begin_start_session(rc_client_load_state_t* load_state)
   }
 }
 
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+/* for the app's preparser: the game being loaded (its buffer and memrefs), or NULL */
+rc_client_game_info_t* rc_client_loading_game(rc_client_t* client)
+{
+  rc_client_load_state_t* load_state = client ? client->state.load : NULL;
+  return load_state ? load_state->game : NULL;
+}
+#endif
+
 static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     rc_client_subset_info_t* subset,
     const rc_api_achievement_definition_t* achievement_definitions, uint32_t num_achievements)
@@ -2107,6 +2121,10 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
       + sizeof(rc_trigger_t) + sizeof(rc_condset_t) * 2 /* trigger container */
       + sizeof(rc_condition_t) * 8 /* assume average trigger length of 8 conditions */
       + sizeof(rc_client_achievement_info_t);
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+  if (achievement_definitions->definition && achievement_definitions->definition[0] == '#')
+    size -= sizeof(rc_trigger_t) + sizeof(rc_condset_t) * 2 + sizeof(rc_condition_t) * 8;   /* already parsed */
+#endif
   buffer = &load_state->game->buffer;
   rc_buffer_reserve(buffer, size * num_achievements);
 
@@ -2135,6 +2153,20 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
 
     memaddr = read->definition;
     rc_runtime_checksum(memaddr, achievement->md5);
+
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+    /* "#<n>": the app parsed this logic while the game data downloaded (into this
+     * game's buffer and memrefs, the same way as below) and kept only a token */
+    if (memaddr && memaddr[0] == '#') {
+      achievement->trigger = rc_client_preparsed_trigger(memaddr + 1);
+      if (achievement->trigger)
+        goto trigger_done;
+      RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "No preparsed logic for achievement %u", read->id);
+      achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+      achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+      goto trigger_done;
+    }
+#endif
 
     rc_init_preparse_state(&preparse);
     preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
@@ -2167,6 +2199,9 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
       rc_destroy_preparse_state(&preparse);
     }
 
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+  trigger_done:
+#endif
     achievement->created_time = read->created;
     achievement->updated_time = read->updated;
 

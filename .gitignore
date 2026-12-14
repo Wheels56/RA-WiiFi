@@ -12,3 +12,11 @@ sd_backup/
 # local toolchain
 tools/
 pc_app/native/build/
+wii_module/feas/feas_report*.txt
+wii_module/feas/sets/
+wii_module/feas/sets_nolb/
+wii_module/feas/v2_norp/
+wii_module/feas/v3_nostr/
+wii_module/feas/v_stream/
+wii_module/wiionly/wo_report*.txt
+wii_hasher/build/

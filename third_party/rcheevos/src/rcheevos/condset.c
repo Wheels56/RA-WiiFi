@@ -236,6 +236,16 @@ rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
     return NULL;
   }
 
+#ifdef RC_DROP_INDIRECT_CONDITIONS
+  /* AddAddress/AddSource/SubSource steps only matter while parsing: they are folded
+   * into the (shared) modified memref of the condition they feed, and the evaluation
+   * never looks at them. Don't keep a copy. What still walks the ->next chain after
+   * loading (progress serialization, rc_validate, invalidating a bad address) sees
+   * the chain without them; the Wii-only module uses none of those. */
+  result -= local_condset.num_indirect_conditions;
+  local_condset.num_indirect_conditions = 0;
+#endif
+
   condset_with_conditions = RC_ALLOC_WITH_TRAILING(rc_condset_with_trailing_conditions_t,
                                                    rc_condition_t, conditions, result, parse);
   if (parse->offset < 0)
@@ -401,9 +411,13 @@ rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
           break;
 
         case RC_CONDITION_CLASSIFICATION_INDIRECT:
+#ifdef RC_DROP_INDIRECT_CONDITIONS
+          goto skip_link;               /* already folded into the parse state */
+#else
           memcpy(indirect_conditions, &condition, sizeof(condition));
           *next = indirect_conditions++;
           break;
+#endif
 
         default:
           memcpy(other_conditions, &condition, sizeof(condition));
@@ -413,6 +427,9 @@ rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
 
       next = &(*next)->next;
     }
+#ifdef RC_DROP_INDIRECT_CONDITIONS
+  skip_link:
+#endif
 
     if (**memaddr != '_')
       break;

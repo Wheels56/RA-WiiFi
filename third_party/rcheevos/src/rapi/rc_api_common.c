@@ -637,7 +637,18 @@ int rc_json_get_string(const char** out, rc_buffer_t* buffer, const rc_json_fiel
       return 1;
     }
 
+#ifdef RC_JSON_INPLACE
+    /* RA-WiiFi (Wii-only build): decode the string where it lies in the server's
+     * response instead of copying it into the response buffer, so a game's
+     * logic text is held once, not twice, while it loads. Decoding never grows
+     * a string (an escape is always longer than what it stands for), so dst
+     * never passes src; the terminator lands at or before the closing quote.
+     * Needs a writable response body, and nothing may re-scan this string
+     * afterwards: the parser reads each array entry once, front to back. */
+    *out = dst = (char*)src;
+#else
     *out = dst = (char*)rc_buffer_reserve(buffer, len - 1); /* -2 for quotes, +1 for null terminator */
+#endif
 
     do {
       if (*src == '\\') {
@@ -696,6 +707,10 @@ int rc_json_get_string(const char** out, rc_buffer_t* buffer, const rc_json_fiel
       *dst++ = *src++;
     } while (*src != '\"');
 
+#ifdef RC_JSON_INPLACE
+    *dst = '\0';
+    return 1;
+#endif
   } else {
     *out = dst = (char*)rc_buffer_reserve(buffer, len + 1); /* +1 for null terminator */
     memcpy(dst, src, len);

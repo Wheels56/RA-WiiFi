@@ -77,6 +77,28 @@ Download `RAWIFI.zip` and `RA-WiiFi.exe` from the [latest release](../../release
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
 `hash FILE.iso` and `run --ip ADDRESS`.
 
+## Wii-only mode (no PC)
+
+Release v1.0.0 adds a module that talks to RetroAchievements by itself over the Wii's Wi-Fi
+(HTTPS with BearSSL), plus a Homebrew Channel app, **RA-WiiFi Hasher**:
+
+1. Copy `apps/rawifi_hasher` to the SD card and run it from the Homebrew Channel.
+2. Press **1** to sign in. Only the token RetroAchievements returns is saved (NAND:
+   `/shared2/rawifi.usr`); the password is not kept.
+3. Press **A** to hash the games in `sd:/wbfs` (WBFS, split WBFS or ISO). The table goes to NAND
+   (`/shared2/rawifi.txt`). Press **2** to check each game with RetroAchievements.
+4. Install the cIOS as in [Install](#install), using the release's Wii-only `RAWIFI.app`.
+5. Play. Adding a game later only needs another run of the hasher, not a reinstall.
+
+The module holds no account details or game list. Unlocks are shown by the disc-slot LED (fast
+blinking for 3 s). It maps memory IOS leaves unused (about 2.9 MB) for the achievement data, so
+even the largest Wii sets fit. Disc versions whose hash RetroAchievements doesn't list, or lists
+without achievements, are skipped. Softcore only for now.
+
+Sources: `wii_module/wiionly` (module), `wii_hasher` (app; built with devkitPPC/libogc:
+`bash wii_hasher/build.sh`), `wii_module/feas` (memory and feasibility tests),
+`wii_hasher/wii_hash.py` (the same hash on a PC).
+
 ## Known issues
 
 - **Wi-Fi drops every 3 to 5 minutes.** The Wii's Wi-Fi goes unsteady and the connection closes.
@@ -118,3 +140,5 @@ over USB.
   protocol and rcheevos fork (GPLv3; versions in `wii_module/UPSTREAM.txt`). RA-WiiFi is GPLv3 too.
 - d2x cIOS and cios-lib: davebaol, Waninkoko and others (GPLv2+).
 - [rcheevos](https://github.com/RetroAchievements/rcheevos): RetroAchievements (MIT).
+- [BearSSL](https://bearssl.org/): Thomas Pornin (MIT). [SoftFloat 3e](http://www.jhauser.us/arithmetic/SoftFloat.html):
+  John R. Hauser (BSD). [libogc](https://github.com/devkitPro/libogc) / devkitPPC: devkitPro (zlib/GPL).
