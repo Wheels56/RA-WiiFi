@@ -95,7 +95,7 @@ def main() -> int:
                                         "BR_RDRAND", "BR_AES_X86NI", "BR_SSE2", "BR_POWER8", "BR_amd64", "BR_i386",
                                         "BR_BE_UNALIGNED", "BR_LE_UNALIGNED", "BR_64", "BR_ARMEL_CORTEXM_GCC",
                                         "BR_INT128", "BR_UMUL128")]
-    rc_defs = ["-DRC_NO_THREADS", "-DRC_COMPACT_OPERAND", "-DRC_JSON_INPLACE", "-DRC_DROP_INDIRECT_CONDITIONS", "-DRC_CLIENT_PREPARSED_TRIGGERS", "-DRC_DISABLE_LUA", "-DNDEBUG"]
+    rc_defs = ["-DRC_NO_THREADS", "-DRC_COMPACT_OPERAND", "-DRC_JSON_INPLACE", "-DRC_DROP_INDIRECT_CONDITIONS", "-DRC_CLIENT_PREPARSED_TRIGGERS", "-DRC_CLIENT_RICH_PRESENCE_GATE", "-DRC_DISABLE_LUA", "-DNDEBUG"]
     inc_rc = ["-I", os.path.join(RC, "include"), "-I", os.path.join(RC, "src"), "-I", RC,
               "-I", os.path.join(NATIVE, "pc_compat")]
     inc_bear = ["-I", os.path.join(BEAR, "inc"), "-I", os.path.join(BEAR, "src")]

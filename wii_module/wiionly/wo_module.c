@@ -33,6 +33,7 @@
 #include "wo_layout.h"
 #include "wo_map.h"
 #include "wo_secrets.h"
+#include "../source/cheat_scan.h"
 
 #ifndef WO_DAYS            /* build date, from build_wo.py (BearSSL day count) */
 #define WO_DAYS 740326u
@@ -101,6 +102,8 @@ static volatile u32 g_area_nonzero;
 static const char *volatile g_step = "waiting for a game";
 static volatile u32 g_frame_src;        /* 1 = hook counter, 2 = timer */
 static volatile u32 g_hook_frames, g_timer_frames;
+static volatile u32 g_hook_skipped;      /* retraces that passed while a check ran */
+static volatile u32 g_cheats;            /* cheat_scan.h result; CHEATS_FOUND sticks */
 static volatile u32 g_mem2_hi = 0x13400000u;
 static volatile u32 g_sync_calls;
 static const char *g_hash;
@@ -422,7 +425,9 @@ static u32 frame_thread(void *arg)
 		const wo_status *st;
 		os_sync_before_read((void *)VBI_COUNTER, 4);
 		cur = *(volatile u32 *)VBI_COUNTER;
-		if (cur != prev) {                     /* a game frame (WiiFlow's RA hook) */
+		if (cur != prev) {                     /* a game frame (the frame-counter Gecko code) */
+			if (g_frame_src == 1 && cur - prev > 1u && cur - prev < 600u)
+				g_hook_skipped += cur - prev - 1u;
 			prev = cur;
 			last_change = now;
 			g_frame_src = 1;
@@ -449,6 +454,15 @@ static u32 frame_thread(void *arg)
 		    st->game_id == 0 && st->login_tries + st->load_tries > 1) {
 			led_start(3, 900);                 /* trouble signing in or loading */
 			last_problem = now;
+		}
+		{   /* cheat codes: at the start, then every 5 s (codes can be added mid-game) */
+			static u32 last_scan;
+			if (g_cheats != CHEATS_FOUND && (!last_scan || now - last_scan >= 5000u)) {
+				last_scan = now ? now : 1u;
+				g_cheats = cheat_scan();
+				if (g_cheats == CHEATS_FOUND)
+					wo_core_cheats_found();
+			}
 		}
 		led_step();
 		g_fr_loops++;
@@ -708,6 +722,8 @@ static void build_report(void)
 		o = put(o, "\nframes: "); o = put_u(o, st->frames);
 		o = put(o, " source "); o = put(o, g_frame_src == 1 ? "hook" : g_frame_src == 2 ? "timer" : "-");
 		o = put(o, " (hook "); o = put_u(o, g_hook_frames); o = put(o, " timer "); o = put_u(o, g_timer_frames);
+		o = put(o, " skipped "); o = put_u(o, g_hook_skipped);
+		o = put(o, g_cheats == CHEATS_FOUND ? " CHEATS (hardcore off)" : g_cheats == CHEATS_FRAME_CODE_ONLY ? " codes: frame counter only" : " codes: none");
 		o = put(o, ") cost_us avg "); o = put_u(o, st->frame_us_avg); o = put(o, " max "); o = put_u(o, st->frame_us_max);
 		o = put(o, " cache_syncs "); o = put_u(o, g_sync_calls);
 		o = put(o, " mode "); o = put_u(o, WO_SYNC_READS);

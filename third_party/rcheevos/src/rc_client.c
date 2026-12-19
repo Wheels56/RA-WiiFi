@@ -139,6 +139,10 @@ static void rc_client_hide_progress_tracker(rc_client_t* client, rc_client_game_
 static void rc_client_load_error(rc_client_load_state_t* load_state, int result, const char* error_message);
 static rc_client_async_handle_t* rc_client_load_game(rc_client_load_state_t* load_state, const char* hash, const char* file_path);
 static void rc_client_ping(rc_client_scheduled_callback_data_t* callback_data, rc_client_t* client, rc_clock_t now);
+#ifdef RC_CLIENT_RICH_PRESENCE_GATE
+/* the host says whether it can spare the memory for a rich presence script this long */
+extern int rc_client_rich_presence_gate(size_t script_len);
+#endif
 static void rc_client_raise_leaderboard_events(rc_client_t* client, rc_client_subset_info_t* subset);
 static void rc_client_raise_pending_events(rc_client_t* client, rc_client_game_info_t* game);
 static void rc_client_reschedule_callback(rc_client_t* client, rc_client_scheduled_callback_data_t* callback, rc_clock_t when);
@@ -2465,7 +2469,11 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       load_state->game->public_.console_id = fetch_game_sets_response.console_id;
       rc_mutex_unlock(&load_state->client->state.mutex);
 
-      if (fetch_game_sets_response.rich_presence_script && fetch_game_sets_response.rich_presence_script[0]) {
+      if (fetch_game_sets_response.rich_presence_script && fetch_game_sets_response.rich_presence_script[0]
+#ifdef RC_CLIENT_RICH_PRESENCE_GATE
+          && rc_client_rich_presence_gate(strlen(fetch_game_sets_response.rich_presence_script))
+#endif
+          ) {
         result = rc_runtime_activate_richpresence(&load_state->game->runtime, fetch_game_sets_response.rich_presence_script, NULL, 0);
         if (result != RC_OK) {
           RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing rich presence", result);

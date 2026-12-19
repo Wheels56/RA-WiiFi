@@ -12,6 +12,10 @@ typedef struct {
 	const unsigned long *unlocked;         /* achievements already unlocked: their logic becomes "0=1" */
 	unsigned n_unlocked;
 	const char *rp_text;                   /* JSON-escaped replacement rich presence script, or 0 to keep */
+	unsigned rp_max;                       /* keep the game's own script when it's at most this long */
+	unsigned rp_base;                      /* (its bytes written before this call) */
+	size_t retract;                        /* after slim_feed: drop this many bytes from the end of the
+	                                        * earlier output and move this call's output back to meet it */
 	/* parse: called with each achievement's logic ("MemAddr", NUL-terminated, raw
 	 * JSON text) as soon as it has arrived; returns a token number, or -1 to keep
 	 * the text. The logic is then replaced by "#<token>", so the reply no longer
@@ -26,7 +30,9 @@ typedef struct {
 } slim_t;
 
 void   slim_init(slim_t *s);   /* clears everything, options included */
-/* Filter the next n bytes; writes at most n bytes to out (out may equal in). Returns bytes written. */
+/* Filter the next n bytes; writes at most n bytes to out (out may equal in). Returns bytes written.
+ * out must directly follow the previous output: with rp_max set, a rich presence script found
+ * to be too long is taken back out, see retract. */
 size_t slim_feed(slim_t *s, const char *in, size_t n, char *out);
 
 #endif

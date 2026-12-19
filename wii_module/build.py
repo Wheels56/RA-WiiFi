@@ -40,7 +40,7 @@ def main() -> int:
                      "-Wall", "-Wno-builtin-macro-redefined", "-Wno-unused-but-set-variable",
                      "-Wno-unused-function", "-Wno-unused-variable", "-Wno-pointer-sign",
                      "-Wno-address-of-packed-member", "-Wno-int-to-pointer-cast", "-Wno-pointer-to-int-cast",
-                     "-DRA_LINK_NET=1", "-I", SRC, "-I", LIB] + (["-DRA_NET_DISABLED=1"] if NO_WIFI else [])
+                     "-DRA_LINK_NET=1", "-DRA_MAX_CHAIN_NODES=64", "-I", SRC, "-I", LIB] + (["-DRA_NET_DISABLED=1"] if NO_WIFI else [])
     sources = [os.path.join(SRC, f) for f in ("main.c", "exi.c", "vi.c", "led.c", "net_link.c", "libgcc_be.c")]
     sources += [os.path.join(LIB, f) for f in ("ios.c", "ipc.c", "libc.c", "mem.c", "swi_mload.c", "timer.c")]
     asm = [os.path.join(SRC, "start.s"), os.path.join(LIB, "syscalls.s"), os.path.join(LIB, "tools.s"),

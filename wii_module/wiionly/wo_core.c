@@ -15,6 +15,7 @@
 #include "wo_core.h"
 #include "json_slim.h"
 #include "wo_preparse.h"
+#include "wo_heap.h"
 
 /* Longest achievement logic parsed while downloading (longer ones stay text).
  * The biggest seen in the 310 Wii sets is 63 KB. */
@@ -24,11 +25,35 @@
 #include "rc_api_runtime.h"
 #include "rc_api_user.h"
 
-/* The rich presence script sent to the site in place of the game's own: it
- * saves memory (Mario Kart Wii's script is 57 KB) and says what this is. */
+/* Rich presence: a game's own script is kept when it's at most WO_RP_MAX bytes
+ * (most are a few KB). A longer one is replaced by WO_RP_TEXT to save memory
+ * (Mario Kart Wii's script is 57 KB). */
 #ifndef WO_RP_TEXT
 #define WO_RP_TEXT "Display:\\nOn Real Hardware!"   /* JSON-escaped */
 #endif
+/* The Wii-only module's release version. RA tells tools apart by the
+ * User-Agent, so bump this with every release. */
+#ifndef RA_WIIFI_VERSION
+#define RA_WIIFI_VERSION "1.1.0"
+#endif
+
+#ifndef WO_RP_MAX
+#define WO_RP_MAX 16384
+#endif
+
+/* rcheevos asks before parsing the rich presence script (RC_CLIENT_RICH_PRESENCE_GATE).
+ * Parsed, a script takes about 4 times its length (LEGO Star Wars: 8.5 KB of text,
+ * 33 KB parsed); allow it only if that leaves WO_RP_SPARE free while the game loads
+ * (the load's buffers are freed right after), so a big set still loads. Without it the site gets "Playing <title>" plus the tag. */
+#ifndef WO_RP_SPARE
+#define WO_RP_SPARE 0x4000
+#endif
+int rc_client_rich_presence_gate(size_t script_len)
+{
+	wo_heap_stats st;
+	wo_heap_get_stats(&st);
+	return st.largest_free >= script_len * 5 + WO_RP_SPARE;
+}
 
 #define QLEN 8
 
@@ -385,9 +410,20 @@ void wo_core_init(rc_client_read_memory_func_t read_memory, char *resp_buf, size
 	 * trap instruction, and the first call (as a game finishes loading) halted
 	 * IOS. Our own clock, with its 32-bit wraps counted, avoids that code. */
 	rc_client_set_get_time_millisecs_function(g_client, get_time_ms);
-	copy_str(g_ua, sizeof g_ua, "RA-WiiFi/0.2 (Wii) ");
+	copy_str(g_ua, sizeof g_ua, "RA-WiiFi/" RA_WIIFI_VERSION " (Wii) ");
 	n = strlen(g_ua);
 	rc_client_get_user_agent_clause(g_client, g_ua + n, sizeof g_ua - n);
+}
+
+/* Cheat codes are loaded (cheat_scan.h): hardcore goes off for the rest of
+ * the session, as emulators do. (RA-WiiFi plays casual today; this keeps a
+ * future hardcore mode honest.) Casual unlocks are not blocked. */
+void wo_core_cheats_found(void)
+{
+	if (g_client && rc_client_get_hardcore_enabled(g_client)) {
+		rc_client_set_hardcore_enabled(g_client, 0);
+		log_message("Cheat codes detected: hardcore mode switched off", g_client);
+	}
 }
 
 const char *wo_core_user_agent(void)
@@ -492,8 +528,10 @@ void wo_net_begin_body(void)
 		g_slim.unlocked = g_unl;              /* stays allocated until the game has loaded */
 		g_slim.n_unlocked = g_n_unl;
 		g_slim.rp_text = WO_RP_TEXT[0] ? WO_RP_TEXT : 0;
+		g_slim.rp_max = WO_RP_MAX;
 	}
 }
+
 
 int wo_net_sink(void *ctx, const char *data, size_t n)
 {
@@ -501,9 +539,14 @@ int wo_net_sink(void *ctx, const char *data, size_t n)
 	g_body_in += (uint32_t)n;
 	if (g_resp_len + n + 1 > g_resp_cap)
 		return 1;                          /* too big for the buffer */
-	if (g_slim_on)                         /* filter: output never longer than input */
+	if (g_slim_on) {                       /* filter: output never longer than input */
 		n = slim_feed(&g_slim, data, n, g_resp + g_resp_len);
-	else
+		if (g_slim.retract) {              /* a too-long rich presence script taken back out */
+			memmove(g_resp + g_resp_len - g_slim.retract, g_resp + g_resp_len, n);
+			g_resp_len -= (uint32_t)g_slim.retract;
+			g_slim.retract = 0;
+		}
+	} else
 		memcpy(g_resp + g_resp_len, data, n);
 	g_resp_len += (uint32_t)n;
 	g_resp[g_resp_len] = 0;

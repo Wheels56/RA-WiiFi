@@ -21,6 +21,7 @@
 #include "gc_ra_protocol.h"
 #include "ra_build.h"
 #include "usb_link.h"
+#include "cheat_scan.h"
 #if RA_LINK_NET
 void ra_net_read_game_id(u8 *out);   /* net_link.c */
 #endif
@@ -1823,6 +1824,212 @@ static s32 ra_snap_collect(void)
 }
 #endif
 
+#if RA_LINK_NET
+/* ---- RA-WiiFi frame stream (the app answered "RDY2") ----------------------
+ * Every fire records the watched bytes in rs_buf, whether or not the link is
+ * busy: a full record, a delta against the record before (a bitmap of the
+ * changed bytes, then those bytes) or "same". When no batch is in flight,
+ * everything recorded goes out as one CMD_SNAPSHOT_BATCH (as much as fits in
+ * a request), without waiting for anything. Its reply confirms the whole
+ * batch, and only then are those records dropped: a slow link just makes the
+ * batches bigger, and records made while the connection is down go out once
+ * the app is back. Wire format: pc_app/wiira.py (CMD_SNAPSHOT_BATCH). */
+#define RA_CMD_SNAPSHOT_BATCH  0x0C
+#define RS_FULL       0
+#define RS_DELTA      1
+#define RS_SAME       2
+#define RS_BUF_SIZE   (40u * 1024u)
+#define RS_BATCH_HDR  10u   /* u32 stream id, u32 first record, u16 records */
+
+static u8  rs_buf[RS_BUF_SIZE];
+static u32 rs_len;                       /* bytes of records not yet confirmed */
+static u32 rs_count;                     /* records in rs_buf */
+static u32 rs_first_seq = 1;             /* number of the first one */
+static u32 rs_sent_len, rs_sent_count;   /* the batch in flight (0 = none) */
+static u8  rs_prev[RA_MAX_WATCH_ADDRS];  /* values of the last record */
+static u8  rs_cur[RA_MAX_WATCH_ADDRS];
+static u16 rs_prev_count, rs_prev_wl;
+static u8  rs_prev_ok, rs_force_full = 1;
+static u8  rs_on;                        /* the app takes batches */
+static u32 rs_id;                        /* this run's stream id (never 0) */
+static u32 rs_hello_seen;
+static u32 rs_lost;                      /* records dropped because the buffer was full */
+
+static void rs_put32(u8 *p, u32 v)
+{
+	p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v;
+}
+
+static u32 rs_rec_len(u32 off)
+{
+	return 2u + (((u32)rs_buf[off] << 8) | rs_buf[off + 1]);
+}
+
+/* Drop the first n records (the app has them). No memmove in this libc. */
+static void rs_drop_front(u32 n)
+{
+	u32 off = 0, i;
+	if (n > rs_count)
+		n = rs_count;
+	for (i = 0; i < n; i++)
+		off += rs_rec_len(off);
+	for (i = 0; i + off < rs_len; i++)
+		rs_buf[i] = rs_buf[i + off];
+	rs_len -= off;
+	rs_count -= n;
+	rs_first_seq += n;
+}
+
+/* Drop every record not in flight; the next one is a full record. Their
+ * numbers are used again: the app never saw them. */
+static void rs_drop_unsent(void)
+{
+	rs_lost += rs_count - rs_sent_count;
+	rs_len = rs_sent_len;
+	rs_count = rs_sent_count;
+	rs_force_full = 1;
+}
+
+/* After every hello: does the app take batches, and which records has it? */
+static void rs_check_peer(void)
+{
+	u32 stream, id, last, gen = ra_net_peer(&stream, &id, &last);
+	if (gen == rs_hello_seen)
+		return;
+	rs_hello_seen = gen;
+	if (!rs_id)
+		rs_id = vi_read_hw_timer() | 1u;
+	rs_on = (u8)stream;
+	rs_sent_len = rs_sent_count = 0;   /* a new connection: nothing is in flight on it */
+	if (!stream)
+		return;
+	if (id == rs_id && last + 1u >= rs_first_seq && last < rs_first_seq + rs_count) {
+		rs_drop_front(last + 1u - rs_first_seq);   /* the rest follow on from what it has */
+	} else {
+		rs_lost += rs_count;                       /* it can't use them: start over */
+		rs_len = rs_count = 0;
+		rs_force_full = 1;
+	}
+}
+
+static void rs_capture(void)
+{
+	u16 count = ra_watchlist_count, i;
+	u32 frame, need, nb, nchg = 0, off, j;
+	u8 kind, *p;
+
+	if (!rs_id)
+		rs_id = vi_read_hw_timer() | 1u;
+	{   /* MEM2 read bound from the OS global (as ra_send_snapshot does) */
+		static u32 bound_tick = 0;
+		if ((bound_tick++ % 60u) == 0u)
+			ra_mem2_bound_refresh();
+	}
+	++ra_frame_counter;
+	frame = (ra_game_frame != 0) ? ra_game_frame : ra_frame_counter;
+	for (i = 0; i < count; i++)
+		rs_cur[i] = ra_read_ppc_byte(ra_watchlist[i]);
+
+	nb = ((u32)count + 7u) / 8u;
+	if (rs_force_full || !rs_prev_ok || rs_prev_wl != ra_wl_seq || rs_prev_count != count) {
+		kind = RS_FULL;
+	} else {
+		for (i = 0; i < count; i++)
+			if (rs_cur[i] != rs_prev[i])
+				nchg++;
+		kind = nchg ? RS_DELTA : RS_SAME;
+	}
+	need = 7u + (kind == RS_FULL ? 4u + count : kind == RS_DELTA ? nb + nchg : 0u);
+	if (rs_len + need > RS_BUF_SIZE) {
+		rs_drop_unsent();
+		kind = RS_FULL;
+		need = 7u + 4u + count;
+		if (rs_len + need > RS_BUF_SIZE)
+			return;   /* the batch in flight fills the buffer: this frame is lost */
+	}
+
+	off = rs_len;
+	rs_buf[off]     = (u8)((need - 2u) >> 8);
+	rs_buf[off + 1] = (u8)(need - 2u);
+	rs_buf[off + 2] = kind;
+	rs_put32(rs_buf + off + 3, frame);
+	p = rs_buf + off + 7;
+	if (kind == RS_FULL) {
+		p[0] = (u8)(ra_wl_seq >> 8); p[1] = (u8)ra_wl_seq;
+		p[2] = (u8)(count >> 8);     p[3] = (u8)count;
+		memcpy(p + 4, rs_cur, count);
+	} else if (kind == RS_DELTA) {
+		memset(p, 0, nb);
+		for (i = 0, j = nb; i < count; i++) {
+			if (rs_cur[i] != rs_prev[i]) {
+				p[i >> 3] |= (u8)(1u << (i & 7));
+				p[j++] = rs_cur[i];
+			}
+		}
+	}
+	rs_len += need;
+	rs_count++;
+	memcpy(rs_prev, rs_cur, count);
+	rs_prev_count = count;
+	rs_prev_wl = ra_wl_seq;
+	rs_prev_ok = 1;
+	rs_force_full = 0;
+}
+
+/* The reply to the batch in flight: it confirms the batch. 0 = the link is
+ * free for this fire's exchanges, RA_USB_ETIMEOUT = still in flight. */
+static s32 rs_collect(void)
+{
+	s32 ret;
+	if (!ra_usb_posted())
+		return 0;
+	ret = ra_usb_reap(0);   /* poll: never hold up recording */
+	if (ret == RA_USB_ETIMEOUT)
+		return ret;
+	if (ret == 0) {
+		ra_parse_response(ra_snap_rx_buf);
+		if (rs_sent_count)
+			rs_drop_front(rs_sent_count);
+	}
+	rs_sent_len = rs_sent_count = 0;   /* failed: those records go out again */
+	return 0;
+}
+
+static void rs_send(void)
+{
+	ra_gc_header_t *hdr = (ra_gc_header_t *)ra_snap_tx_buf;
+	u8 *p = ra_snap_tx_buf + sizeof(ra_gc_header_t);
+	u32 off = 0, n = 0, l;
+	const u32 room = RA_SNAP_TX_BUDGET - sizeof(ra_gc_header_t) - RS_BATCH_HDR;
+
+	if (rs_sent_count || !rs_count || ra_usb_posted())
+		return;
+	while (n < rs_count && n < 0xFFFFu) {
+		l = rs_rec_len(off);
+		if (off + l > room)
+			break;
+		off += l;
+		n++;
+	}
+	if (!n)
+		return;
+	hdr->magic       = RA_MAGIC_GC_TO_ESP;
+	hdr->command     = RA_CMD_SNAPSHOT_BATCH;
+	hdr->payload_len = (u16)(RS_BATCH_HDR + off);
+	rs_put32(p, rs_id);
+	rs_put32(p + 4, rs_first_seq);
+	p[8] = (u8)(n >> 8);
+	p[9] = (u8)n;
+	memcpy(p + RS_BATCH_HDR, rs_buf, off);
+	memset(ra_snap_rx_buf, 0, sizeof(ra_snap_rx_buf));
+	if (ra_usb_post(ra_snap_tx_buf, sizeof(ra_gc_header_t) + RS_BATCH_HDR + off,
+	                ra_snap_rx_buf, sizeof(ra_snap_rx_buf)) == 0) {
+		rs_sent_len = off;
+		rs_sent_count = n;
+	}
+}
+#endif /* RA_LINK_NET */
+
 /* Send ADDR_RESPONSE for the currently pending query — read each addr from
  * PPC RAM, build the response, ship via Phase B. The response from ESP may
  * carry the next ADDR_QUERY round (multi-pass convergence), a
@@ -2382,6 +2589,20 @@ static u32 ra_poll_thread(void *arg)
 				 * ADDR_RESPONSE rounds and resync next, and only then this
 				 * fire's snapshot goes on the wire — the same sequence the ESP
 				 * sees over EXI. Still in flight = skip the fire. */
+#if RA_LINK_NET
+				rs_check_peer();
+				if (rs_on && ra_chain_node_count == 0) {
+					/* stream: record this frame, then send what piled up
+					 * if the last batch has been answered */
+					rs_capture();
+					if (rs_collect() == 0) {
+						for (i = 0; i < 12 && ra_pending_query_count > 0; i++)
+							(void)ra_send_addr_response();
+						ra_do_resync();
+						rs_send();
+					}
+				} else
+#endif
 				if (ra_snap_collect() == 0) {
 #if RA_SPIKE_LOG
 					_maxw = 0;
@@ -2483,6 +2704,26 @@ static u32 ra_poll_thread(void *arg)
 			 * the VBI edge (vs timer fallback). "VBI c=xxxxxxxx f=N v=M":
 			 * v==f means perfect vblank lock; v==0 means hook not
 			 * installed (running on fallback). */
+#if RA_LINK_NET
+			/* Cheat codes (cheat_scan.h): checked every 5 s, since codes can be
+			 * added mid-game. Once found, the app is told after every hello;
+			 * it switches hardcore off (pc_app/wiira.py). */
+			{
+				static u32 cheats, cheats_told_gen, last_scan_tick;
+				u32 st, id, last, gen;
+				if (cheats != CHEATS_FOUND &&
+				    (!last_scan_tick || vi_ticks_to_us(now_tick - last_scan_tick) > 5000000u)) {
+					last_scan_tick = now_tick ? now_tick : 1u;
+					cheats = cheat_scan();
+				}
+				gen = ra_net_peer(&st, &id, &last);
+				if (cheats == CHEATS_FOUND && gen != cheats_told_gen) {
+					static const u8 msg[] = "CHEATS found: Gecko codes besides the frame counter are loaded";
+					cheats_told_gen = gen;
+					ra_debug_send_always(msg, sizeof(msg) - 1);
+				}
+			}
+#endif
 			if (vi_ticks_to_us(now_tick - last_diag_tick) > 5000000u) {
 				u8 m[48];
 				u32 o = 0;

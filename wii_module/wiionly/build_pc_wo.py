@@ -21,7 +21,7 @@ skip = ("rc_game_arena.c", "rc_libretro.c", "rc_client_raintegration.c", "rc_cli
 rc = [s for s in rc if os.path.basename(s) not in skip] + [os.path.join(RC, "src", "rhash", "md5.c"), os.path.join(NATIVE, "rc_game_arena_pc.c")]
 bear = glob.glob(os.path.join(B, "src", "**", "*.c"), recursive=True)
 mine = [os.path.join(HERE, f) for f in ("wo_core.c", "wo_preparse.c", "wo_heap.c", "ra_https.c", "pc_wo_test.c")] + [os.path.join(HERE, "..", "feas", "json_slim.c")]
-defs = ["/DRC_NO_THREADS", "/DRC_COMPACT_OPERAND", "/DRC_JSON_INPLACE", "/DRC_DROP_INDIRECT_CONDITIONS", "/DRC_CLIENT_PREPARSED_TRIGGERS", "/DRC_DISABLE_LUA", "/DWO_POISON", "/D_CRT_SECURE_NO_WARNINGS",
+defs = os.environ.get("WO_EXTRA_DEFS", "").split() + ["/DRC_NO_THREADS", "/DRC_COMPACT_OPERAND", "/DRC_JSON_INPLACE", "/DRC_DROP_INDIRECT_CONDITIONS", "/DRC_CLIENT_PREPARSED_TRIGGERS", "/DRC_CLIENT_RICH_PRESENCE_GATE", "/DRC_DISABLE_LUA", "/DWO_POISON", "/D_CRT_SECURE_NO_WARNINGS",
         "/DBR_AES_X86NI=0", "/DBR_SSE2=0", "/DBR_RDRAND=0", "/DBR_POWER8=0", "/DBR_amd64=0", "/DBR_i386=0"]
 inc = ["/I" + p for p in (HERE, os.path.join(HERE, "..", "feas"), os.path.join(B, "inc"), os.path.join(B, "src"),
                           os.path.join(RC, "include"), os.path.join(RC, "src"), RC, os.path.join(NATIVE, "pc_compat"))]

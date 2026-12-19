@@ -131,6 +131,214 @@ class SimWii:
             self.mem[addr + i] = b
 
 
+class SimStreamWii(SimWii):
+    """The stream side (hello version 2): records every frame, sends what piled up as one batch,
+    keeps records until a reply confirms them, as main.c's stream code does."""
+
+    def __init__(self, sock, game_id=b"RTSTE1", stream_id=0x1234):
+        super().__init__(sock, game_id)
+        self.stream_id = stream_id
+        self.recs = []          # (seq, bytes) not yet confirmed
+        self.next_seq = 1
+        self.prev = None        # (wl_seq, values) of the last record
+        self.force_full = False
+
+    def hello(self):
+        self.link.send(b"WRA1" + self.game_id + b"\x02\x00")
+        rep = self.link.recv(30)
+        assert rep[:4] == b"RDY2", rep
+        pid, plast = struct.unpack(">II", rep[4:12])
+        if pid == self.stream_id and self.recs and plast >= self.recs[0][0] - 1:
+            self.recs = [r for r in self.recs if r[0] > plast]
+        else:
+            self.recs = []
+            self.force_full = True
+
+    def boot(self):
+        self.hello()
+        rep = self.xfer(struct.pack(">BBH", 0x52, 0x01, 0), 4)
+        assert rep[0] == 0xAE
+        self.fetch_watchlist()
+        self.xfer(struct.pack(">BBHH", 0x52, 0x0B, 2, 0), 6)
+
+    def capture(self):
+        self.frame += 1
+        vals = bytes(self.mem.get(a, 0) for a in self.wl)
+        if self.force_full or self.prev is None or self.prev[0] != self.wl_seq or len(self.prev[1]) != len(vals):
+            body = struct.pack(">BIHH", wiira.REC_FULL, self.frame, self.wl_seq, len(vals)) + vals
+            self.force_full = False
+        elif vals == self.prev[1]:
+            body = struct.pack(">BI", wiira.REC_SAME, self.frame)
+        else:
+            bm = bytearray((len(vals) + 7) // 8)
+            changed = bytearray()
+            for i, (a, b) in enumerate(zip(self.prev[1], vals)):
+                if a != b:
+                    bm[i >> 3] |= 1 << (i & 7)
+                    changed.append(b)
+            body = struct.pack(">BI", wiira.REC_DELTA, self.frame) + bytes(bm) + bytes(changed)
+        self.prev = (self.wl_seq, vals)
+        self.recs.append((self.next_seq, struct.pack(">H", len(body)) + body))
+        self.next_seq += 1
+
+    def send_batch(self):
+        """Send everything recorded; the reply confirms it. Returns the reply's event type."""
+        if not self.recs:
+            return None
+        sent = list(self.recs)
+        payload = struct.pack(">IIH", self.stream_id, sent[0][0], len(sent)) + b"".join(r for _, r in sent)
+        rep = self.xfer(struct.pack(">BBH", 0x52, wiira.CMD_SNAPSHOT_BATCH, len(payload)) + payload, 0)
+        self.recs = self.recs[len(sent):]
+        evt = rep[2]
+        if evt == wiira.EVT_WATCHLIST_UPDATE:
+            total, chunks, seq = struct.unpack(">HHH", rep[6:12])
+            self.fetch_watchlist()
+            assert len(self.wl) == total
+            self.wl_seq = seq
+            self.refetches += 1
+        elif evt == wiira.EVT_ACHIEVEMENT:
+            aid, tlen = struct.unpack(">IB", rep[6:11])
+            self.unlocked.append((aid, rep[11:11 + tlen].decode()))
+        return evt
+
+    def run_frames(self, frames, per_batch=4):
+        for i in range(frames):
+            self.capture()
+            if (i + 1) % per_batch == 0:
+                self.send_batch()
+        self.send_batch()
+
+
+class StreamTest(unittest.TestCase):
+    GOOD = {"games": {"RTSTE1": "0123456789abcdef0123456789abcdef"}}
+
+    def start(self, rc, settings):
+        a, b = socket.socketpair()
+        session = wiira.Session(rc, wiira.Link(a), settings)
+        t = threading.Thread(target=lambda: SimTest._run(session), daemon=True)
+        t.start()
+        return a, b, t, session
+
+    def test_every_frame_is_checked(self):
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        settings = dict(self.GOOD)
+        a, b, t, session = self.start(rc, settings)
+        wii = SimStreamWii(b)
+        wii.boot()
+        wii.run_frames(8)
+        self.assertEqual(wii.unlocked, [])
+        # A one-frame blip inside a batch: the old one-snapshot-per-round-trip link could miss it.
+        wii.capture()
+        wii.mem[0x1234] = 5
+        wii.capture()
+        wii.mem[0x1234] = 0
+        wii.capture()
+        wii.send_batch()
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [101])
+        self.assertEqual(session.frames, 8 + 3 + 4)
+        # The pointer achievement: the list grows mid-stream, the Wii refetches, a full record follows.
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(8)
+        self.assertIn(0x3010, wii.wl)
+        wii.mem[0x3010] = 7
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [101, 102])
+        b.close()
+        t.join(5)
+
+    def test_frames_kept_through_a_dropped_connection(self):
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        settings = dict(self.GOOD)
+        a, b, t, session = self.start(rc, settings)
+        wii = SimStreamWii(b)
+        wii.boot()
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(12)
+        self.assertIn(0x3010, wii.wl)
+        a.close()
+        b.close()
+        t.join(5)
+        # Wi-Fi gone: the Wii keeps recording; the blip happens during the gap.
+        for i in range(30):
+            if i == 10:
+                wii.mem[0x3010] = 7
+            if i == 11:
+                wii.mem[0x3010] = 0
+            wii.capture()
+        a, b, t, session = self.start(rc, settings)
+        wii.link = wiira.Link(b)
+        wii.hello()
+        self.assertEqual(len(wii.recs), 30, "the app had none of the gap's records")
+        wii.run_frames(2)
+        self.assertEqual([u[0] for u in wii.unlocked], [102], "the unlock during the gap was caught")
+        self.assertEqual(session.frames, 32, "every kept frame was checked, with the same watchlist")
+        b.close()
+        t.join(5)
+
+    def test_batch_sent_twice_is_checked_once(self):
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        settings = dict(self.GOOD)
+        a, b, t, session = self.start(rc, settings)
+        wii = SimStreamWii(b)
+        wii.boot()
+        for _ in range(5):
+            wii.capture()
+        kept = list(wii.recs)
+        wii.send_batch()
+        wii.recs = kept + wii.recs   # the reply was "lost": the Wii sends the same records again
+        wii.capture()
+        wii.send_batch()
+        self.assertEqual(session.frames, 6)
+        b.close()
+        t.join(5)
+
+    def test_cheats_switch_hardcore_off_only(self):
+        """The module reports cheat codes (cheat_scan.h): hardcore goes off, casual unlocks go on."""
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        rc.dll.rc_client_get_hardcore_enabled.restype = wiira.C.c_int
+        rc.dll.rc_client_get_hardcore_enabled.argtypes = [wiira.C.c_void_p]
+        a, b, t, session = self.start(rc, dict(self.GOOD))
+        wii = SimStreamWii(b)
+        wii.boot()
+        rc.dll.rc_client_set_hardcore_enabled(rc.client, 1)   # (a future hardcore mode)
+        rc.dll.rc_client_reset.argtypes = [wiira.C.c_void_p]
+        rc.dll.rc_client_reset(rc.client)   # (switching hardcore on asks the player to reset)
+        msg = b"CHEATS found: Gecko codes besides the frame counter are loaded"
+        wii.xfer(struct.pack(">BBHB", 0x52, wiira.CMD_DEBUG_LOG, len(msg) + 1, len(msg)) + msg, 4)
+        self.assertEqual(rc.dll.rc_client_get_hardcore_enabled(rc.client), 0)
+        wii.run_frames(4)
+        wii.mem[0x1234] = 5
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [101], "casual unlocks are not blocked")
+        b.close()
+        t.join(5)
+
+    def test_old_module_still_works(self):
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        a, b, t, session = self.start(rc, dict(self.GOOD))
+        wii = SimWii(b)
+        wii.boot()   # hello version 1: RDY1 and one snapshot per round trip
+        for _ in range(3):
+            wii.step()
+        wii.mem[0x1234] = 5
+        for _ in range(3):
+            wii.step()
+        self.assertEqual([u[0] for u in wii.unlocked], [101])
+        b.close()
+        t.join(5)
+
+
 class SimTest(unittest.TestCase):
     def test_achievements_over_the_link(self):
         ra = FakeRA()

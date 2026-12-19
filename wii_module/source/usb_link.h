@@ -48,6 +48,13 @@ s32 ra_usb_reap(u32 timeout_ms);
 /* 1 while a posted exchange has not been reaped. */
 u32 ra_usb_posted(void);
 
+#if RA_LINK_NET
+/* net_link.c: what the app said in its last "ready". Returns a count that
+ * goes up with every new hello; stream = 1 when the app takes frame batches,
+ * with the stream id and last record it already has. */
+u32 ra_net_peer(u32 *stream, u32 *id, u32 *last);
+#endif
+
 /* Largest request: 8192 would need a framing pad byte (8193 = 3 pages). */
 #define RA_USB_TX_MAX     8191u
 

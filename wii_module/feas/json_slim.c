@@ -17,6 +17,9 @@
  *     whose ID hasn't been read before its logic is left alone.
  *   - rp_text: the rich presence script becomes this one (when the original
  *     is at least as long; otherwise it becomes "", no rich presence).
+ *     With rp_max, a script up to rp_max bytes is kept as it is: it's passed
+ *     through, and once it passes rp_max it's taken back out (retract) and
+ *     replaced like a dropped one.
  *
  * Kept: IDs, points, flags, the logic of achievements still to get, and the
  * game's title. The fields stay present because rcheevos requires them.
@@ -62,6 +65,8 @@ void slim_init(slim_t *s)
 size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 {
 	size_t i, o = 0;
+	if (s->skip == 6)
+		s->rp_base = s->cap_len;          /* the script's bytes so far are all in earlier output */
 	for (i = 0; i < n; i++) {
 		char c = in[i];
 
@@ -127,6 +132,27 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 				out[o++] = c;
 				s->skip = 0;
 				s->n_kept++;
+			}
+			continue;
+		}
+
+		if (s->skip == 6) {               /* passing the rich presence script through */
+			if (s->esc) s->esc = 0;
+			else if (c == '\\') s->esc = 1;
+			else if (c == '"') {              /* it fitted: keep it */
+				out[o++] = '"';
+				s->skip = 0;
+				s->in_str = 0;
+				continue;
+			}
+			if (s->cap_len < s->rp_max) {
+				out[o++] = c;
+				s->cap_len++;
+			} else {                          /* too long: take it back out; the stand-in follows at its end */
+				o -= s->cap_len - s->rp_base;  /* its bytes from this call */
+				s->retract += s->rp_base;      /* and from earlier calls */
+				s->skip = 4;
+				s->dropped = s->cap_len + 1;
 			}
 			continue;
 		}
@@ -215,7 +241,9 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 				continue;
 			}
 			if (c == '"' && s->depth == 1 && key_is(s, "RichPresencePatch") && s->rp_text) {
-				s->skip = 4;
+				s->skip = s->rp_max ? 6 : 4;
+				s->cap_len = 0;
+				s->rp_base = 0;
 				s->in_str = 1;
 				s->dropped = 0;
 				continue;

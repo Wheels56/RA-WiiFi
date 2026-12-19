@@ -32,7 +32,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "0.1"
+VERSION = "0.1.0"
 UDP_PORT = 47830
 TCP_PORT = 47831
 HERE = Path(__file__).resolve().parent
@@ -40,20 +40,32 @@ RES = Path(getattr(sys, "_MEIPASS", HERE))   # where wiira_rc.dll is (inside RA-
 APPDIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RA-WiiFi"
 OLD_APPDIR = APPDIR.parent / "WiiRA"   # before the rename: settings and logs move over once
 SETTINGS = APPDIR / "settings.json"
-USER_AGENT = f"RA-WiiFi/{VERSION} (Windows) rcheevos/12.3"
+# "RA-WiiFi-PC" keeps this version's unlocks apart from the Wii-only module's ("RA-WiiFi")
+USER_AGENT = f"RA-WiiFi-PC/{VERSION} (Windows) rcheevos/12.3"
 
 # ---- RA protocol (wii-ra-adapter main/gc_ra_protocol.h) ----------------------------------------
 MAGIC_REQ, MAGIC_RESP = 0x52, 0xAE
 CMD_IDENTIFY, CMD_LOAD_GAME, CMD_SNAPSHOT, CMD_POLL = 0x01, 0x02, 0x03, 0x04
 CMD_GAME_RESET, CMD_STATUS, CMD_GET_WATCHLIST_CHUNK, CMD_ADDR_RESPONSE = 0x05, 0x06, 0x07, 0x08
 CMD_DEBUG_LOG, CMD_RESET_CREDENTIALS, CMD_GET_CHAIN_CHUNK = 0x09, 0x0A, 0x0B
+# RA-WiiFi stream (hello version 2): the Wii records every frame and sends what has piled up since
+# its last batch, without waiting; the reply to a batch confirms all of it. Batch payload:
+#   u32 stream_id, u32 first_seq, u16 count, then records numbered first_seq, first_seq + 1, ...
+#   record: u16 length (of the rest), u8 kind, u32 frame, then by kind:
+#     REC_FULL:  u16 wl_seq, u16 count, count value bytes
+#     REC_DELTA: bitmap of changed bytes (bit i of byte i // 8), then the changed bytes in order
+#     REC_SAME:  nothing (same values as the record before)
+# Deltas are against the record before, across batches, so the app keeps the last values.
+CMD_SNAPSHOT_BATCH = 0x0C
+REC_FULL, REC_DELTA, REC_SAME = 0, 1, 2
+MAX_CATCH_UP = 10   # checks to run for one record when frames were missed (timers stay on time)
 EVT_NONE, EVT_ACHIEVEMENT, EVT_WATCHLIST_UPDATE = 0x00, 0x01, 0x02
 ST_GAME_LOADED, ST_ACTIVE = 0x06, 0x07
 DEVICE_ID = 0x52410001
 WARNING_ID = 101000001   # rcheevos: server notices posing as achievements (never submitted)
 CHUNK_ADDRS = 1024
 MAX_WATCH = 6144
-PHASE_B = (CMD_SNAPSHOT, CMD_ADDR_RESPONSE)   # replies without the write-phase pad
+PHASE_B = (CMD_SNAPSHOT, CMD_ADDR_RESPONSE, CMD_SNAPSHOT_BATCH)   # replies without the write-phase pad
 
 # Game ID -> hash, from wii-ra-adapter's main/wii_game_hashes.h (only entries with a real hash).
 KNOWN_GAMES = {
@@ -386,6 +398,8 @@ class Session:
         self.unlocks: list[tuple[int, str]] = []
         self.frames = self.deferred = 0
         self.last_report = time.monotonic()
+        self.stream: dict | None = None  # stream state (hello version 2), kept across reconnects
+        self.last_frame: int | None = None
 
     # watchlist
     def grow(self, pend: list[tuple[int, int]]) -> int:
@@ -406,7 +420,19 @@ class Session:
             log("The Wii didn't say hello; is it running the RA-WiiFi module?")
             return False
         gid = hello[4:10].decode("ascii", "replace")
+        version = hello[10] if len(hello) > 10 else 1
         log(f"Wii connected, game ID {gid}")
+        st = self.settings.get("_stream")
+        if version >= 2 and st and st["game"] == gid and gid == self.settings.get("_loaded_id"):
+            # The same game after a dropped connection: carry on where the stream left off, with the
+            # same watchlist, so the frames the Wii kept during the gap can still be checked.
+            self.game_id = gid
+            self.stream = st
+            self.wl, self.wl_set = st["wl"], st["wl_set"]
+            self.published, self.seq = st["published"], st["seq"]
+            log(f"Picking up the stream after frame record {st['last_seq']}")
+            self.link.send(b"RDY2" + struct.pack(">II", st["id"], st["last_seq"]))
+            return True
         if gid != self.settings.get("_loaded_id") and not self.load(gid):
             return False
         self.game_id = gid
@@ -416,8 +442,19 @@ class Session:
         self.published = list(self.wl)
         self.seq = 0
         log(f"Watching {len(self.wl)} bytes of Wii memory to start with")
-        self.link.send(b"RDY1")
+        if version >= 2:
+            self.stream = {"game": gid, "id": 0, "last_seq": 0, "vals": None, "wl_seq": 0, "frame": None}
+            self.save_stream()
+            self.settings["_stream"] = self.stream
+            self.link.send(b"RDY2" + struct.pack(">II", 0, 0))
+        else:
+            self.settings.pop("_stream", None)
+            self.link.send(b"RDY1")
         return True
+
+    def save_stream(self) -> None:
+        if self.stream is not None:
+            self.stream.update(wl=self.wl, wl_set=self.wl_set, published=self.published, seq=self.seq)
 
     def load(self, gid: str) -> bool:
         """Load the game's achievements. Interactive: ask again while the hash is unknown or
@@ -458,6 +495,7 @@ class Session:
                 log(f"{title} (RA game {gid_ra}): {s.num_unlocked}/{s.num_core} achievements unlocked"
                     + (f", {s.num_unsupported} unsupported" if s.num_unsupported else ""))
             self.settings["_loaded_id"] = gid
+            self.settings.pop("_cheats", None)   # a new game: checked afresh
             return True
 
     def run(self) -> None:
@@ -493,13 +531,29 @@ class Session:
             return pad + body + struct.pack(">I", zlib.crc32(body))
         if cmd == CMD_SNAPSHOT:
             return self.snapshot(req)
+        if cmd == CMD_SNAPSHOT_BATCH:
+            return self.batch(req)
         if cmd == CMD_DEBUG_LOG:
             n = req[4] if len(req) > 4 else 0
-            log("Wii: " + req[5:5 + n].decode("ascii", "replace"))
+            text = req[5:5 + n].decode("ascii", "replace")
+            if text.startswith("CHEATS"):
+                self.cheats_found()
+            else:
+                log("Wii: " + text)
             return b"\xff" * 4 + esp_header(self.status, data=struct.pack(">I", DEVICE_ID))
         if cmd == CMD_GAME_RESET:
             log("The game was reset")
         return pad + esp_header(self.status)
+
+    def cheats_found(self) -> None:
+        """The module found Gecko codes besides its frame counter (cheat_scan.h): hardcore goes
+        off for the rest of the session, as emulators do. Casual unlocks carry on."""
+        if self.settings.get("_cheats"):
+            return
+        self.settings["_cheats"] = True
+        self.rc.dll.rc_client_set_hardcore_enabled(self.rc.client, 0)
+        log("Cheat codes detected on the Wii (USB Loader GX's Ocarina codes). Hardcore mode is off "
+            "for this session; casual achievements still count.")
 
     def watchlist_chunk(self, idx: int) -> bytes:
         total = len(self.published)
@@ -515,6 +569,7 @@ class Session:
         self.seq = seq & 0xFFFF
         self.published = list(self.wl)
         self.update_at = time.monotonic()
+        self.save_stream()
         n = len(self.published)
         notify = struct.pack(">HHH", n, max(1, (n + CHUNK_ADDRS - 1) // CHUNK_ADDRS), self.seq)
         return esp_header(self.status, EVT_WATCHLIST_UPDATE, 0, notify)
@@ -524,20 +579,92 @@ class Session:
             return esp_header(self.status)
         frame, count, wl_seq = struct.unpack(">IHH", req[4:12])
         values = req[20:20 + count]
-        if wl_seq != self.seq or count != len(self.published) or len(values) != count:
+        if len(values) != count:
+            values = b""   # (short request: treated as a list mismatch)
+        rep = self.check(frame, wl_seq, values, catch_up=False)
+        return rep if rep is not None else self.reply()
+
+    def check(self, frame: int, wl_seq: int, values: bytes, catch_up: bool = True) -> bytes | None:
+        """Check one frame's memory. Returns a reply that has to go out now (the Wii must fetch a
+        new watchlist first), else None."""
+        if wl_seq != self.seq or len(values) != len(self.published):
             # The Wii's list isn't ours (a reconnect, or a refetch still going): ask for ours.
             self.deferred += 1
             if not self.update_at or time.monotonic() - self.update_at > 3:
                 return self.publish(wl_seq + 1)
-            return esp_header(self.status)
+            return None
         self.update_at = 0.0
         self.status = ST_ACTIVE
         self.rc.cache_put(self.published, values)
         if self.grow(self.rc.pending()):
             self.deferred += 1   # a pointer moved: fetch the new addresses before evaluating
             return self.publish(self.seq + 1)
-        self.rc.do_frame()
+        n = 1
+        if catch_up and self.last_frame is not None and 0 < frame - self.last_frame:
+            n = min(frame - self.last_frame, MAX_CATCH_UP)   # frames the Wii missed: keep timers on time
+        self.last_frame = frame
+        for _ in range(n):
+            self.rc.do_frame()
         self.frames += 1
+        self.take_events()
+        return None
+
+    def batch(self, req: bytes) -> bytes:
+        """A batch of frame records (see CMD_SNAPSHOT_BATCH): every record is decoded, so the
+        values stay in step with the Wii's; records are checked until one needs a reply."""
+        st = self.stream
+        if st is None or len(req) < 14:
+            return self.reply()
+        sid, first, n = struct.unpack(">IIH", req[4:14])
+        if sid != st["id"]:
+            st.update(id=sid, last_seq=0, vals=None)   # a new stream (the module started again)
+        out = None
+        off = 14
+        for i in range(n):
+            if off + 2 > len(req):
+                break
+            ln = struct.unpack(">H", req[off:off + 2])[0]
+            rec = req[off + 2:off + 2 + ln]
+            off += 2 + ln
+            seq = first + i
+            if seq <= st["last_seq"] or len(rec) < 5:
+                continue   # (already checked: a batch sent again after a lost reply)
+            kind = rec[0]
+            frame = struct.unpack(">I", rec[1:5])[0]
+            if kind == REC_FULL:
+                wl_seq, count = struct.unpack(">HH", rec[5:9])
+                vals = bytes(rec[9:9 + count])
+            elif st["vals"] is None or seq != st["last_seq"] + 1:
+                # Records are missing before this one: its values can't be rebuilt. Skip until the
+                # next full record, and ask for one (a refetch makes the Wii send it).
+                st["vals"] = None
+                st["last_seq"] = seq
+                self.deferred += 1
+                if out is None and (not self.update_at or time.monotonic() - self.update_at > 3):
+                    out = self.publish(self.seq + 1)
+                continue
+            elif kind == REC_DELTA:
+                wl_seq, cur = st["wl_seq"], st["vals"]
+                nb = (len(cur) + 7) // 8
+                bm, changed = rec[5:5 + nb], rec[5 + nb:]
+                vals = bytearray(cur)
+                j = 0
+                for k in range(len(cur)):
+                    if bm[k >> 3] & (1 << (k & 7)):
+                        vals[k] = changed[j]
+                        j += 1
+                vals = bytes(vals)
+            else:
+                wl_seq, vals = st["wl_seq"], st["vals"]
+            st.update(vals=vals, wl_seq=wl_seq, last_seq=seq)
+            if out is None:
+                out = self.check(frame, wl_seq, vals)
+            else:
+                self.deferred += 1   # after a refetch request: these use the old list
+        self.save_stream()
+        return out if out is not None else self.reply()
+
+    def take_events(self) -> None:
         for etype, eid, points, text in self.rc.events():
             if etype == 1 and eid >= WARNING_ID:
                 log(f"Note from RetroAchievements: {text}")
@@ -548,6 +675,9 @@ class Session:
                 log(f"Server error: {text}")
             elif etype == 15:
                 log("*** Set mastered!")
+
+    def reply(self) -> bytes:
+        """The usual reply: the next unlock for the disc-slot light, else just the status."""
         if self.unlocks:
             eid, title = self.unlocks.pop(0)
             t = title.encode("utf-8")[:120]

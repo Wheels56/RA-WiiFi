@@ -18,6 +18,7 @@ void wo_core_frame(void);          /* once per game frame */
 void wo_core_idle(void);           /* when no frames are coming (e.g. loading) */
 void wo_core_set_unlock_hook(void (*hook)(uint32_t id, uint32_t points));
 const char *wo_core_user_agent(void);
+void wo_core_cheats_found(void);   /* cheat codes loaded: hardcore off */
 
 /* ---- network thread ---- */
 typedef struct {

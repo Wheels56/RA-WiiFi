@@ -531,7 +531,9 @@ typedef struct __attribute__((packed)) {
 #define RA_MAX_DP_PARENTS        128
 
 /** Console-side static cap; the ESP refuses to emit past its own cap. */
+#ifndef RA_MAX_CHAIN_NODES   /* (the Wi-Fi build sets 64: the PC app sends no chain table) */
 #define RA_MAX_CHAIN_NODES       3072  /* 2026-07-03: 2048->3072 for the LB+RP experiment (SMG ach-only was already 1797; d2x BSS +22.5KB, fits) */
+#endif
 
 /** Nodes per GET_CHAIN_CHUNK response:
  *  6B esp hdr + 8B chunk hdr + N×8 <= EXI_MAX_TRANSACTION_SIZE (8192) */
