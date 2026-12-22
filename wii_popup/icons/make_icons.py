@@ -98,11 +98,24 @@ if __name__ == '__main__':
     out = sys.argv[1]
     t = outlined([r.replace(' ', '') for r in TROPHY.split('\n') if r])
     c = outlined(check())
-    pal = b''.join(struct.pack('>I', yuv(PAL[k]) if PAL[k] else 0) for k in KEYS).ljust(64, b'\0')
-    pack = lambda g: bytes(KEYS.index(r[x]) << 4 | KEYS.index(r[x + 1]) for r in g for x in range(0, N, 2))
-    dots = b''.join(struct.pack('bb', 46 + x, 46 + y) for x, y in D) + bytes(R)
+    pal = b''.join(struct.pack('>I', yuv(PAL[k]) if PAL[k] else 0) for k in KEYS)
+    def pack(g):                                          # runs: (length - 1) << 4 | colour
+        o = []
+        for v in (KEYS.index(k) for r in g for k in r):
+            if o and o[-1] & 15 == v and o[-1] < 0xF0:
+                o[-1] += 16
+            else:
+                o.append(v)
+        return bytes(o)
+
+    dots = b''.join(struct.pack('bb', 46 + x, 46 + y) for x, y in D) 
     r1, r2 = rays(False), rays(True)
-    b = pal + pack(t) + pack(c) + dots + pack(r1) + pack(r2)
+    art, at = b'', []
+    for g in (t, c, r1, r2):
+        at.append(len(art))
+        art += pack(g)
+    assert len(pal) == 56                                 # popup.c: pal[14]
+    b = bytes(R) + struct.pack('>4H', *at) + pal + dots + art     # entry.S splits it after 16
     open(os.path.join(out, 'icons.bin'), 'wb').write(b)
     im = Image.new('RGB', (N * 3 + 8, N + RAYS + 4), (90, 130, 170))
     for i, g in enumerate((r1 + t, r2 + t, [['.'] * N] * RAYS + c)):

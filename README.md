@@ -91,6 +91,11 @@ Small icons show in the bottom right corner:
 The disc-slot light shows the same: one long flash when ready, fast blinking for 3 seconds on an
 unlock.
 
+An unlock also plays a short chime on the first Wii Remote's speaker. If you don't hear it, turn the
+volume up in the HOME menu, under **Wii Remote Settings**. If the game is playing its own sound on the
+remote, the chime waits for a gap, and is skipped after about 4 seconds. Tested on a Wii in Mario Kart
+Wii so far; a game without the functions it needs just shows the trophy.
+
 ### SD, USB and disc games
 
 - **SD card and USB drive:** games in `/wbfs` (WBFS, split WBFS or ISO). The USB drive can be FAT32
@@ -105,7 +110,7 @@ USB and disc support has been tested in Dolphin and with drive images, not yet o
 
 The hasher writes `/codes/<game ID>.gct` for each game (on the SD card, and on a FAT32 USB drive that
 has USB Loader GX on it). It's a small Gecko code that counts the game's frames, so achievements are
-checked once per frame, and draws the icons. It doesn't change anything in the game.
+checked once per frame, draws the icons and plays the chime. It doesn't change anything in the game.
 
 - Files that already hold other codes are left alone; those games get no icons.
 - Any other code counts as a cheat. Casual unlocks carry on; a future hardcore mode would switch off.
@@ -219,7 +224,7 @@ over USB, plus RA-WiiFi's own messages for streaming frames.
 - `wii_module/source`: the Wii + PC module. `pc_app`: its PC app.
 - `wii_module/wiionly`: the Wii-only module. It uses memory IOS leaves free (about 2.9 MB).
 - `wii_hasher`: the hasher app, and `wii_hash.py`, the same hash on a PC.
-- `wii_popup`: the frame counter and icons.
+- `wii_popup`: the frame counter, icons and Wii Remote chime.
 - `wii_module/feas`: memory and feasibility tests.
 
 ## Build
@@ -227,7 +232,7 @@ over USB, plus RA-WiiFi's own messages for streaming frames.
 ```
 python wii_module\build.py               # -> release\RAWIFI.app (needs arm-none-eabi GCC: set ARM_GCC)
 python wii_module\wiionly\build_wo.py --public   # -> release\wii_only_public\RAWIFI.app (Wii-only module)
-bash wii_popup/build.sh                  # (in WSL/Linux, devkitPPC) -> the code file: frame counter and icons
+bash wii_popup/build.sh                  # (in WSL/Linux, devkitPPC) -> the code file: frame counter, icons, chime
 bash wii_hasher/build.sh                 # (in WSL/Linux, devkitPPC) -> release/sd_card/apps/rawifi_hasher
 python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>   # the hasher app's cIOS setup, on a PC
 python wii_module\wiionly\make_ca_list.py ...   # -> ca_list.h, the trusted certificate authorities (see the file)

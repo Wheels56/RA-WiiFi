@@ -136,7 +136,7 @@ def main() -> int:
     jobs.append((os.path.join(MOD, "feas", "json_slim.c"), "json_slim", ["-std=gnu99"]))
     jobs.append((os.path.join(HERE, "ra_https.c"), "ra_https", ["-std=gnu99"] + bear_defs + inc_bear + inc_mod))
     jobs.append((os.path.join(HERE, "wo_module.c"), "wo_module",
-                 ["-std=gnu99", "-DWO_DAYS=%du" % days] + bear_defs + rc_defs + inc_bear + inc_rc + inc_mod))
+                 ["-std=gnu99", "-DWO_DAYS=%du" % days] + (["-DWO_PEEK"] if "--peek" in sys.argv else []) + bear_defs + rc_defs + inc_bear + inc_rc + inc_mod))
     jobs.append((os.path.join(HERE, "wo_map.c"), "wo_map", ["-std=gnu99"] + inc_mod))
     jobs.append((os.path.join(HERE, "wo_aeabi.s"), "asm_wo_aeabi", ["-x", "assembler-with-cpp"]))
     for f in ("vi.c", "libgcc_be.c"):

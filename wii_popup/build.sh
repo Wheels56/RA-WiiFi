@@ -7,7 +7,7 @@ B=${DEVKITPRO:-$HOME/dkp/opt/devkitpro}/devkitPPC/bin/powerpc-eabi
 mkdir -p build
 python3 icons/make_icons.py icons 2>/dev/null || echo "(icons.bin kept: Pillow not installed here)"
 $B-gcc -mcpu=750 -mbig-endian -msoft-float -mmultiple -Os -fno-jump-tables -ffreestanding -fno-builtin \
-  -fno-tree-loop-distribute-patterns -mno-sdata -Wall -Wextra $X -c popup.c -o build/popup.o
+  -fno-tree-loop-distribute-patterns -fno-move-loop-invariants -mno-sdata -Wall -Wextra $X -c popup.c -o build/popup.o
 $B-gcc -mcpu=750 -c entry.S -o build/entry.o
 $B-ld -T link.ld build/entry.o build/popup.o -o build/popup.elf
 $B-objcopy -O binary build/popup.elf ${O:-popup.bin}

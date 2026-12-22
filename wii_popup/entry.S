@@ -19,8 +19,7 @@ _start:
 	lwz 4,0x2FF8(3)
 	addi 4,4,1
 	stw 4,0x2FF8(3)
-	addis 3,31,(started-1b)@ha
-	addi 3,3,(started-1b)@l
+	addi 3,31,(started-1b)
 	lwz 0,0(3)
 	cmpwi 0,0
 	bne 3f
@@ -37,8 +36,7 @@ _start:
 	bdnz 2b
 	sync
 	isync
-3:	addis 3,31,(state-1b)@ha
-	addi 3,3,(state-1b)@l
+3:	addi 3,31,(state-1b)
 	bl popup_frame
 	lwz 0,0x90(1)
 	mtxer 0
@@ -88,11 +86,22 @@ _restgpr_31_x: lwz 31,-4(11)
 	.globl popup_frame_end
 popup_frame_end:
 	/* The loader puts this code at 0x800022B8 (code list at 0x800022A8), so
-	 * offset 8 past a multiple of 32 is the start of a cache line. */
-	.balign 32
-	.space 8
+	 * offset 8 past a multiple of 32 is the start of a cache line (link.ld). */
 	.globl state
 state:	.ascii "RAWiiPop"
-	.space 24                 /* command + padding: one line */
-started: .space 32                /* this processor's own */
-	.incbin "icons/icons.bin"
+	.space 8                  /* command, padding */
+	.incbin "icons/icons.bin", 0, 16      /* completes the cache line */
+started: .space 28                /* this processor's own */
+	.space 140                /* the chime's */
+/* the chime: k = 2 r cos(w) * 16384, start height, r^2 * 32768, first and last packet */
+	.macro note k, amp, r2, from, to
+	.hword \k, \amp, \r2
+	.byte \from, \to
+	.endm
+	note 14971, 13570, 32713, 0, 18       /* 1046.5 Hz, and an octave up */
+	note -19031, 4343, 32648, 0, 18
+	note 6186, 14983, 32713, 12, 30       /* 1318.5 Hz, and an octave up */
+	note -30373, 1982, 32648, 12, 30
+	note -2329, 15219, 32713, 25, 43      /* 1568 Hz */
+	note -19050, 12409, 32713, 38, 143    /* 2093 Hz */
+	.incbin "icons/icons.bin", 16         /* last: its length varies */

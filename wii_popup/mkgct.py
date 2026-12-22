@@ -5,7 +5,7 @@
 Run by build.sh."""
 import struct
 
-VAR_WORDS = 14                       # after the marker: words that change while it runs
+VAR_WORDS = 48                       # after the marker: words that change while it runs
 
 
 def mix(words):

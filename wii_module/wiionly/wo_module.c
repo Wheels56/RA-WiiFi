@@ -1151,6 +1151,21 @@ static void serve(u32 ms)
 			memcpy(f_peer, from, 8);
 			f_have_peer = 1;
 			send_report(from);
+#ifdef WO_PEEK
+		/* test builds only (build_wo.py --peek): "RAWOM" address length = game memory
+		 * (MEM1 only, so never the account), "RAWOT" = show the trophy */
+		} else if (r >= 11 && !memcmp(n_io, "RAWOM", 5)) {
+			u32 a = n_io[5] | (n_io[6] << 8) | (n_io[7] << 16) | ((u32)n_io[8] << 24), n = n_io[9] | (n_io[10] << 8);
+			if (n <= 1024u && a < 0x01800000u - n) {
+				os_sync_before_read((void *)(a & ~31u), (n + 63u) & ~31u);
+				memcpy(f_bounce, "RAPK", 4);
+				memcpy(f_bounce + 4, &a, 4);
+				memcpy(f_bounce + 8, (const void *)a, n);
+				(void)so_send_on(n_top, n_params, f_udp, f_bounce, 8u + n, from);
+			}
+		} else if (r >= 5 && !memcmp(n_io, "RAWOT", 5)) {
+			icon_set(ICON_TROPHY);
+#endif
 #ifdef WO_PROFILER
 		} else if (r >= 9 && !memcmp(n_io, "RAWOP", 5)) {
 			/* profiler samples from index i: "RAPF", count, i, record address, up to 256 PCs */

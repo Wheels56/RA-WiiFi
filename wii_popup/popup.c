@@ -8,6 +8,8 @@
  * THAT picture, never into the one on screen (which is about to go away:
  * drawing there made the first popup flicker).
  *
+ * With the trophy, a chime plays on the first Wii Remote (see "chime" below).
+ *
  * The cIOS module says what to show through the mailbox at the "RAWiiPop"
  * marker. Position-independent: no globals, all data comes after the code. */
 
@@ -15,6 +17,8 @@ typedef unsigned int u32;
 typedef int s32;
 typedef unsigned char u8;
 typedef signed char s8;
+typedef short s16;
+typedef unsigned short u16;
 
 #define VI_VTR    (*(volatile unsigned short *)0xCC002000)
 #define VI_HSW    (*(volatile unsigned short *)0xCC002048)
@@ -32,12 +36,40 @@ typedef signed char s8;
 
 enum { NONE, LOADING, READY, TROPHY };
 
+#define NOTES     6              /* resonators in the chime */
+#define PACKET    40             /* samples in one packet to the remote: 1/150 s */
+#define LEAD      2              /* silent packets first: settles the remote's decoder */
+#define LISTEN    16             /* turns with nobody else sending, before we start */
+#define PACKETS   150            /* the chime, with a little silence at the end */
+
+/* chime steps */
+enum { QUIET, OPENING, SENDING, DONE };
+
+typedef s32 (*fn_control)(s32 remote, u32 command, void *callback);
+typedef s32 (*fn_remote)(s32 remote);
+typedef s32 (*fn_send)(s32 remote, const void *data, u32 bytes);
+typedef void (*fn_alarm)(void *alarm, u32 unused, u32 start_hi, u32 start_lo, u32 every_hi, u32 every_lo, void *handler);
+
+struct chime {
+	u32 alarm[12];               /* the game's OSAlarm; first, so the handler finds the rest */
+	u32 control, enabled, send, can_send, periodic;   /* the game's functions; 0 = not found */
+	u32 step, wait, packet;      /* (wait: also counts late packets) */
+	u32 opened;                  /* we turned the speaker on, so we turn it off */
+	s32 pred;
+	u32 size;                    /* what the remote's decoder has */
+	s32 y[NOTES][2];
+};
+struct note { s16 k, amp; u16 r2; u8 from, to; };   /* from, to: packets */
+
 /* The command has a 32-byte cache line to itself: the ARM writes whole lines
  * back, and so does this processor, so nothing else that changes may share it. */
 struct data {
 	u32 magic[2];                /* "RAWiiPop" */
 	u32 cmd;                     /* written by the cIOS: number << 8 | icon; a new value starts it */
-	u32 pad[5];
+	/* fixed: fills the cache line (nothing this processor writes may be in it) */
+	u32 pad;
+	u8 size[8];                  /* loading dots: radius squared (quarter pixels / 4), leading dot first */
+	u16 at[4];                   /* where in art: trophy, check, small and full glimmer */
 	/* this processor's own (next cache line) */
 	u32 started;                 /* entry.S: instruction cache cleared */
 	u32 next;                    /* address of the game's "next picture" variable; 0 = not found yet */
@@ -46,14 +78,23 @@ struct data {
 	u32 cur;                     /* command being shown */
 	u32 t0;                      /* time base when it started */
 	u32 icon;                    /* NONE when it has finished */
-	u32 pad2;
+	struct chime ch;
 	/* fixed from here on */
-	u32 pal[16];                 /* YUYV words; 0 = see-through */
-	u8 art[2][N * N / 2];        /* trophy, check: 4 bits a pixel */
+	struct note note[NOTES];
+	u32 pal[14];                 /* YUYV words; 0 = see-through */
 	s8 dot[8][2];                /* loading dots: centres, quarter pixels */
-	u8 size[8];                  /* radius squared (quarter pixels / 4): leading dot first */
-	u8 ray[2][N * RAYS / 2];     /* glimmer: small, full */
+	u8 art[];                    /* runs of pixels: (length - 1) << 4 | colour */
 };
+
+/* the function that a is in or after: back to its first instruction */
+static u32 before(u32 a, u32 first)
+{
+	u32 i;
+	for (i = 0; i < 64; i++)
+		if (*(const u32 *)(a -= 4) == first)
+			return a;
+	return 0;
+}
 
 /* Finds VISetNextFrameBuffer() by the instructions the loader's hook looks
  * for, then reads the variable's address out of the code just before them:
@@ -61,11 +102,18 @@ struct data {
 static void find_next(struct data *d)
 {
 	const u32 *p = (const u32 *)(d->scan ? d->scan : SCAN_FROM), *e = p + SCAN_STEP / 4;
-	if ((u32)p >= SCAN_TO)
-		return;
+	struct chime *c = &d->ch;
 	for (; p < e; p++) {
 		s32 i;
 		u32 base = 0, have = 0;
+		/* the remote's functions: WPADControlSpeaker (just before the next one),
+		 * WPADSendStreamData, OSSetPeriodicAlarm */
+		if (p[0] == 0x9421FA00u && p[1] == 0x7C0802A6u && !c->send)
+			c->enabled = before(c->control = (u32)p, 0x9421FFF0u);   /* WPADIsSpeakerEnabled */
+		if (p[0] == 0x57861E38u && p[1] == 0x38600018u && p[2] == 0x38E00015u)
+			c->can_send = before(c->send = before((u32)p, 0x9421FF80u), 0x9421FFE0u);   /* WPADCanSendStreamData */
+		if (p[0] == 0x93FA001Cu && p[1] == 0x7C7F1B78u && p[2] == 0x7F64DB78u && p[3] == 0x7F83E378u)
+			c->periodic = (u32)(p - 12);
 		if (p[0] != 0x7CE33B78u || p[1] != 0x38870034u || p[2] != 0x38A70038u || p[3] != 0x38C7004Cu)
 			continue;
 		for (i = -8; i < 0; i++) {
@@ -77,7 +125,7 @@ static void find_next(struct data *d)
 				base += (u32)(s32)(short)w;
 			} else if (have && (w & 0xFC1F0000u) == 0x90070000u) {
 				d->next = base + (u32)(s32)(short)w;     /* stw rM,off(r7) */
-				return;
+				break;
 			}
 		}
 	}
@@ -89,6 +137,115 @@ static u32 now(void)
 	u32 t;
 	__asm__ volatile("mftb %0" : "=r"(t));
 	return t;
+}
+
+/* ---- chime ----
+ * Four rising notes on the first Wii Remote's speaker, through the game's own
+ * remote library (every game's HOME menu has it). The remote takes 6000 samples a
+ * second, 4 bits each, 40 to a packet; the library holds one packet at a time, so
+ * they're sent from a timer of the game's, 150 a second, as the HOME menu does.
+ * The notes are made here, by decaying resonators: a recording wouldn't fit. */
+
+/* the timer: runs in an interrupt, so no floating point */
+static void chime_tick(struct chime *c)
+{
+	const struct note *t = ((struct data *)((u8 *)c - __builtin_offsetof(struct data, ch)))->note;
+	u8 out[PACKET / 2];
+	s32 i, j, n = (s32)c->packet - LEAD - LISTEN;
+	u32 acc = 0;
+
+	if (c->step != SENDING)
+		return;
+	i = ((fn_remote)c->can_send)(0);
+	if (!i && n < -LEAD)
+		c->packet = 0;                          /* the game is playing a sound: wait for its end */
+	if (!i || n < -LEAD) {
+		c->packet += i;
+		if (++c->wait > 600)
+			c->step = DONE;                 /* 4 seconds: remote gone, or still in use */
+		return;
+	}
+	for (j = 0; j < NOTES; j++)
+		if (n == t[j].from) {
+			c->y[j][0] = t[j].amp;
+			c->y[j][1] = 0;
+		}
+	for (i = 0; i < PACKET; i++) {
+		s32 s = 0;
+		u32 code, size = c->size, m;
+		for (j = 0; j < NOTES; j++) {
+			s32 a = c->y[j][0], b = c->y[j][1];
+			if ((u32)n >= t[j].to) {                /* the note's end: fade in a few ms (before the start too) */
+				a -= a >> 5;
+				b -= b >> 5;
+			}
+			s += b;
+			c->y[j][0] = ((t[j].k * a) >> 14) - ((t[j].r2 * b) >> 15);
+			c->y[j][1] = a;
+		}
+		/* Yamaha ADPCM, keeping step with the remote's decoder */
+		s -= c->pred;
+		m = (u32)(s < 0 ? -s : s) * 4 / size;
+		if (m > 7)
+			m = 7;
+		code = m;
+		j = (s32)(size * (2 * m + 1) >> 3);
+		if (s < 0) {
+			code += 8;
+			j = -j;
+		}
+		c->pred += j;
+		size = size * (m < 4 ? 230 : 512 * (m - 1) / 5) >> 8;   /* 307, 409, 512, 614 */
+		if (size < 127)
+			size = 127;
+		if (size > 24576)
+			size = 24576;
+		c->size = size;
+		acc = acc << 4 | code;
+		out[i >> 1] = (u8)acc;                   /* first sample in the high half */
+	}
+	((fn_send)c->send)(0, out, sizeof out);
+	if (++c->packet >= LISTEN + LEAD + PACKETS)
+		c->step = DONE;
+}
+
+extern struct data state;       /* (their addresses as linked, from 0: only for the distance) */
+
+/* once a frame: turns the speaker on, starts the timer, and puts all back after */
+static void chime_frame(struct data *d)
+{
+	struct chime *c = &d->ch;
+	fn_control control = (fn_control)c->control;
+	u32 w = c->wait++;
+
+	if (c->step == OPENING) {
+		if (w == 0) {
+			c->packet = 0;                   /* (counts the extra frames below) */
+			c->opened = !((fn_remote)c->enabled)(0);
+			if (c->opened)
+				control(0, 1, 0);        /* on: takes the remote a few frames */
+		} else if (w == 12) {
+			if (!((fn_remote)c->enabled)(0)) {
+				c->wait = 12;            /* the remote hasn't answered yet: look again */
+				if (++c->packet > 90)
+					c->step = QUIET; /* no remote */
+			} else if (c->opened)
+				control(0, 4, 0);        /* play */
+		} else if (w == 16) {
+			c->packet = c->wait = 0;
+			c->pred = 0;
+			c->size = 127;
+			c->step = SENDING;
+			((fn_alarm)c->periodic)(c, 0, 0, 0, 0, TB_SEC / 150,
+			                        (u8 *)d + ((u32)chime_tick - (u32)&state));
+		}
+	} else if (c->step == DONE) {
+		/* OSCancelAlarm: the next function; newer games pad to 16 bytes */
+		((void (*)(void *))(c->periodic + (*(u32 *)(c->periodic + 0x84) ? 0x84 : 0x90)))(c);
+		if (c->opened)
+			control(0, 0, 0);                /* off */
+		c->step = QUIET;
+	}
 }
 
 /* colour of art pixel (x, y) of the loading dots; head = the leading dot */
@@ -108,12 +265,13 @@ void popup_frame(struct data *d)
 {
 	u32 cmd, xfb, line, std, wpl, height, t;
 	s32 x, y;
-	const u8 *ray = 0;
+	const u8 *src = 0;                   /* picture being unpacked; 0 = no glimmer */
+	u32 run = 0, col = 0;
 
-	if (!d->next) {
+	if (d->scan < SCAN_TO)
 		find_next(d);
+	if (!d->next)
 		return;
-	}
 	cmd = ((volatile struct data *)((u32)d | UNCACHED))->cmd;
 #ifdef DEMO                                  /* test builds: each icon in turn */
 	cmd = *(volatile u32 *)0xC0002FF8 / DEMO;
@@ -123,7 +281,12 @@ void popup_frame(struct data *d)
 		d->cur = cmd;
 		d->icon = cmd & 255;
 		d->t0 = now();
+		if (d->icon == TROPHY && !d->ch.step && d->ch.enabled && d->ch.can_send && d->ch.periodic) {
+			d->ch.step = OPENING;
+			d->ch.wait = 0;
+		}
 	}
+	chime_frame(d);
 	t = now() - d->t0;
 	if (t >= (d->icon == LOADING ? LOAD_MAX : SHOW))
 		d->icon = NONE;
@@ -154,20 +317,24 @@ void popup_frame(struct data *d)
 	xfb = (xfb | 0xC0000000u) + (height - MARGIN - 2 * N - 2 * RAYS) * line + (wpl * 16 - MARGIN - 2 * N) * 2;
 	t /= TB_SEC / 8;                     /* the dots move on 8 times a second */
 	if (d->icon == TROPHY && (t & 7) < 6)    /* glimmer once a second: small, full, small, gone */
-		ray = d->ray[(t & 7) != 0 && (t & 7) != 5];
+		src = d->art + d->at[(t & 7) != 0 && (t & 7) != 5 ? 3 : 2];
 	for (y = -RAYS; y < N; y++, xfb += 2 * line) {
-		if (y < 0 && !ray)
+		if (y < 0 && !src)
 			continue;
+		if (y == 0) {
+			src = d->art + d->at[d->icon != TROPHY];
+			run = 0;
+		}
 		for (x = 0; x < N; x++) {
 			u32 c;
-			if (y < 0) {
-				c = ray[((y + RAYS) * N + x) >> 1];
-				c = d->pal[x & 1 ? c & 15 : c >> 4];
-			} else if (d->icon == LOADING) {
+			if (d->icon == LOADING) {
 				c = dots(d, x, y, t);
 			} else {
-				c = d->art[d->icon != TROPHY][(y * N + x) >> 1];
-				c = d->pal[x & 1 ? c & 15 : c >> 4];
+				if (!run--) {
+					col = *src++;
+					run = col >> 4;
+				}
+				c = d->pal[col & 15];
 			}
 			if (c) {
 				((volatile u32 *)xfb)[x] = c;
