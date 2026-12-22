@@ -29,7 +29,7 @@ USB port. It comes in two versions:
 | LEGO Star Wars: The Complete Saga (USA), from SD | works | works |
 | Mario Kart Wii (USA), from SD | works | not tested |
 | Games on a USB drive | not tested on a Wii | not tested |
-| Game discs | not tested on a Wii | not tested |
+| Game discs | hashing works; unlocks not tested yet | not tested |
 | Other games, other regions | not tested | not tested |
 | Wii U (vWii) | not tested, don't try it yet | not tested, don't try it yet |
 
@@ -105,8 +105,8 @@ Wii so far; a game without the functions it needs just shows the trophy.
   cIOS, so achievements don't work from there.
 
 USB and disc support has been tested in Dolphin and with drive images. On a Wii, hashing a disc has
-worked with one game so far. Version 1.2.1 can't do it ("the drive doesn't answer"); it's fixed for the
-next release. Unlocks in disc games, and USB drives, haven't been tested on a Wii yet.
+worked with one game so far. It needs version 1.2.2 or
+newer: 1.2.1 says "the drive doesn't answer". Unlocks in disc games, and USB drives, haven't been tested on a Wii yet.
 
 ### The code files
 

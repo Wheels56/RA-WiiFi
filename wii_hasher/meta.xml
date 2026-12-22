@@ -2,7 +2,7 @@
 <app version="1">
   <name>RA-WiiFi Hasher</name>
   <coder>RA-WiiFi</coder>
-  <version>1.2.1</version>
+  <version>1.2.2</version>
   <short_description>RetroAchievements hashes for your SD, USB and disc games</short_description>
   <long_description>Hashes the games on the SD card, a USB drive (FAT32, NTFS or WBFS) and the disc in the drive the way RetroAchievements does and saves the table to NAND (/shared2/rawifi.txt) for the RA-WiiFi cIOS module, and writes the frame-lock code for each game to /codes (USB Loader GX: Ocarina on, hook type VBI).</long_description>
   <ahb_access/>
