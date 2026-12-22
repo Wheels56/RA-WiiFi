@@ -96,6 +96,39 @@ out:
 	return 0;
 }
 
+/* cache check (kernel mode, ARM code, no calls): in = {n, addr...}, out = {ctrl, desc...} */
+__attribute__((target("arm"), noinline)) static s32 probe_kernel(void *in, void *out)
+{
+	const u32 *a = (const u32 *)in;
+	u32 *o = (u32 *)out, dacr, base, i, d;
+	__asm__ volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(dacr));
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(0xFFFFFFFFu));
+	__asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(o[0]));
+	__asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(base));
+	base &= 0xFFFFC000u;
+	for (i = 1; i <= a[0]; i++) {
+		d = PT_OK(base) ? ((volatile u32 *)base)[a[i] >> 20] : 0;
+		if ((d & 3u) == 1u)
+			d = PT_OK(d & 0xFFFFFC00u) ? ((volatile u32 *)(d & 0xFFFFFC00u))[(a[i] >> 12) & 0xFFu] : 0xEEEEu;
+		o[i] = d;
+	}
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(dacr));
+	return 0;
+}
+
+void wo_map_probe(const u32 *a, u32 n, u32 *out)
+{
+	static u32 in[12] __attribute__((aligned(32))), res[12] __attribute__((aligned(32)));
+	u32 i;
+	if (n > 11) n = 11;
+	in[0] = n;
+	for (i = 0; i < n; i++) in[1 + i] = a[i];
+	os_sync_after_write(in, sizeof in);
+	Swi_CallFunc(probe_kernel, in, res);
+	os_sync_before_read(res, sizeof res);
+	for (i = 0; i <= n; i++) out[i] = res[i];
+}
+
 /* each page: two words written and read back, both ways round */
 static int block_works(u32 lo, u32 hi)
 {

@@ -5,9 +5,11 @@
  * data is filtered on the way in and never held whole), and the server's
  * Date header returned so the caller learns the real time. */
 
+#include <stdlib.h>
 #include <string.h>
 #include "bearssl.h"
 #include "ra_https.h"
+#include "wo_inflate.h"
 
 #include "../feas/ta_gts_r4.h"
 
@@ -123,6 +125,15 @@ static int starts(const char *line, const char *key)
 	return 1;
 }
 
+/* case-insensitive substring match */
+static int contains(const char *line, const char *key)
+{
+	for (; *line; line++)
+		if (starts(line, key))
+			return 1;
+	return 0;
+}
+
 static unsigned num(const char **p)
 {
 	unsigned v = 0;
@@ -155,6 +166,24 @@ static void parse_date(const char *v, ra_https_result *res)
 	res->date_secs = hh * 3600u + mm * 60u + ss;
 }
 
+static unsigned char *g_gz_window;
+void ra_https_set_gzip_window(unsigned char *window) { g_gz_window = window; }
+
+typedef struct { br_sslio_context *ioc; ra_https_result *res; } gz_src;
+static int gz_read(void *ctx, unsigned char *b, size_t n)
+{
+	gz_src *g = (gz_src *)ctx;
+	int r = br_sslio_read(g->ioc, b, n);
+	if (r > 0)
+		g->res->body_bytes += (uint32_t)r;
+	return r;
+}
+
+static int gz_eof(void *ctx, unsigned char *b, size_t n) { (void)ctx; (void)b; (void)n; return 0; }
+
+#define GZ_STEP 0x8000u
+#define GZ_MAX  0x80000u   /* 512 KB compressed (Mario Kart Wii's 4.4 MB: 134 KB) */
+
 static int post_once(void *ctx, const ra_io *io, const char *host, const char *path,
                      const char *user_agent, const char *content_type, const char *body,
                      const unsigned char *seed, size_t seed_len, uint32_t days, uint32_t secs,
@@ -164,7 +193,7 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	static char line[256];
 	static unsigned char buf[1024];
 	size_t ll = 0;
-	int r, in_body = 0, stopped = 0, first = 1;
+	int r, in_body = 0, stopped = 0, first = 1, gz = 0, gz_ret = -9;
 	long content_length = -1;
 
 	res->stage = 1;
@@ -173,6 +202,7 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	res->body_bytes = 0;
 	res->date_days = res->date_secs = 0;
 	res->resumed = 0;
+	res->gzip = 0;
 
 	br_ssl_client_zero(&t->cc);
 	br_ssl_engine_set_versions(&t->cc.eng, BR_TLS12, BR_TLS12);
@@ -208,6 +238,7 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	    write_str(&t->ioc, " HTTP/1.0\r\nHost: ") < 0 || write_str(&t->ioc, host) < 0 ||
 	    write_str(&t->ioc, "\r\nUser-Agent: ") < 0 || write_str(&t->ioc, user_agent) < 0 ||
 	    write_str(&t->ioc, "\r\nContent-Type: ") < 0 || write_str(&t->ioc, content_type) < 0 ||
+	    (g_gz_window && write_str(&t->ioc, "\r\nAccept-Encoding: gzip") < 0) ||
 	    write_str(&t->ioc, "\r\nConnection: close\r\nContent-Length: ") < 0 ||
 	    write_num(&t->ioc, (unsigned long)slen(body)) < 0 || write_str(&t->ioc, "\r\n\r\n") < 0 ||
 	    write_str(&t->ioc, body) < 0 || br_sslio_flush(&t->ioc) < 0) {
@@ -243,12 +274,58 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 					break;
 				} else if (starts(line, "date:")) {
 					parse_date(line + 5, res);
+				} else if (starts(line, "content-encoding:")) {
+					gz = g_gz_window && contains(line + 17, "gzip");
 				} else if (starts(line, "content-length:")) {
 					const char *p = line + 15;
 					content_length = (long)num(&p);
 				}
 				ll = 0;
 			}
+		}
+		if (in_body && gz) {
+			/* the rest of the reply is one gzip stream. Take all of it first and close
+			 * the connection, then decompress into the sink: processing a big reply
+			 * takes the ARM far longer than receiving it, and a connection left idle
+			 * that long gets dropped. (Not enough memory: decompress as it arrives.) */
+			size_t zl = (size_t)r - i, zc = GZ_STEP;
+			unsigned char *z = (unsigned char *)malloc(zc);
+			res->gzip = 1;
+			if (z) {
+				memcpy(z, buf + i, zl);
+				while (content_length < 0 || (long)zl < content_length) {
+					if (zl == zc) {
+						unsigned char *nz = zc < GZ_MAX ? (unsigned char *)realloc(z, zc + GZ_STEP) : 0;
+						if (!nz) {
+							free(z);
+							res->body_bytes = (uint32_t)zl;
+							res->br_err = br_ssl_engine_last_error(&t->cc.eng);
+							return -7;         /* too big for memory */
+						}
+						z = nz;
+						zc += GZ_STEP;
+					}
+					r = br_sslio_read(&t->ioc, z + zl, zc - zl);
+					if (r <= 0)
+						break;
+					zl += (size_t)r;
+				}
+				res->body_bytes = (uint32_t)zl;
+				res->stage = 6;            /* (all received; decompressing) */
+				gz_ret = wo_gunzip(g_gz_window, z, zl, buf, sizeof buf, gz_eof, 0, sink, sink_ctx);
+				free(z);
+				break;
+			}
+		}
+		if (in_body && gz) {
+			/* streaming: decompress straight into the sink */
+			gz_src g;
+			g.ioc = &t->ioc;
+			g.res = res;
+			res->gzip = 1;
+			res->body_bytes += (uint32_t)((size_t)r - i);
+			gz_ret = wo_gunzip(g_gz_window, buf + i, (size_t)r - i, buf, sizeof buf, gz_read, &g, sink, sink_ctx);
+			break;
 		}
 		if (in_body && i < (size_t)r && !stopped) {
 			res->body_bytes += (uint32_t)((size_t)r - i);
@@ -259,10 +336,20 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	res->br_err = br_ssl_engine_last_error(&t->cc.eng);
 	if (!in_body)
 		return -3;
-	if (stopped)
+	if (gz) {
+		if (gz_ret == WO_INFLATE_STOPPED)
+			return -4;
+		if (gz_ret != WO_INFLATE_OK)
+			return gz_ret == WO_INFLATE_CUT ? -5 : -6;   /* cut off / not valid gzip */
+		/* complete: the stream's last block arrived (no need for a length or close_notify) */
+	}
+	else if (stopped)
 		return -4;
-	if (content_length >= 0 && (long)res->body_bytes < content_length)
+	else if (content_length >= 0 && (long)res->body_bytes < content_length)
 		return -5;                     /* cut off */
+	else if (content_length < 0 && res->br_err != BR_ERR_OK)
+		return -5;                     /* no length given, and the connection ended without TLS's
+		                                * close_notify (e.g. 31, an I/O error): cut off too */
 	res->stage = 5;
 	{
 		br_ssl_session_parameters now;

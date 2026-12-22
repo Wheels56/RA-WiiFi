@@ -19,11 +19,23 @@
 
 /* Longest achievement logic parsed while downloading (longer ones stay text).
  * The biggest seen in the 310 Wii sets is 63 KB. */
+#ifndef WO_LB_TEST
+#define WO_LB_TEST 1     /* speed testing: load and run leaderboards in softcore too (the
+                          * hardcore workload). rcheevos never submits in softcore. */
+#endif
+#ifndef WO_KEEP_LB
+#define WO_KEEP_LB 1     /* keep leaderboards (their logic parsed while it downloads) */
+#endif
+#define WO_RESP_STEP 0x4000u   /* the game data buffer grows 16 KB at a time */
+#ifndef WO_RESP_MAX
+#define WO_RESP_MAX 0x2C000u   /* ...up to 176 KB (wo_layout.h) */
+#endif
 #ifndef WO_SCRATCH
 #define WO_SCRATCH 0x14000
 #endif
 #include "rc_api_runtime.h"
 #include "rc_api_user.h"
+#include "rc_client_internal.h"
 
 /* Rich presence: a game's own script is kept when it's at most WO_RP_MAX bytes
  * (most are a few KB). A longer one is replaced by WO_RP_TEXT to save memory
@@ -75,6 +87,9 @@ static volatile uint32_t g_q_head;            /* frame thread writes, network th
 static uint32_t g_q_tail;                     /* frame thread only */
 static char *g_resp;
 static size_t g_resp_cap;
+static char *g_resp_fixed;                    /* the area's buffer, for replies other than game data */
+static size_t g_resp_fixed_cap;
+static char *g_resp_heap;                     /* game data: on the heap, grown while it arrives */
 static volatile uint32_t g_resp_len, g_body_in;
 static slim_t g_slim;
 static int g_slim_on;
@@ -168,6 +183,12 @@ static void dispatch(void)
 #ifdef WO_POISON
 	memset(g_resp, 0x5A, g_resp_cap);          /* PC test: anything still pointing here turns to 'ZZZ' */
 #endif
+	if (g_resp_heap) {                         /* game data processed: its buffer goes back to the heap */
+		free(g_resp_heap);
+		g_resp_heap = 0;
+		g_resp = g_resp_fixed;
+		g_resp_cap = g_resp_fixed_cap;
+	}
 	free(q->url); free(q->post); free(q->ctype);
 	q->url = q->post = q->ctype = 0;
 	g_q_head++;
@@ -247,9 +268,17 @@ static void RC_CCONV load_done(int result, const char *error, rc_client_t *clien
 		wo_core_refresh_summary();
 	} else {
 		g_phase = 2;
-		g_st.step = "game load failed (retrying in 30 s)";
+		g_st.step = "game load failed (retrying in 10 s)";
 		copy_str(g_st.last_error, sizeof g_st.last_error, error ? error : rc_error_str(result));
-		g_retry_at = g_clock_ms() + 30000;
+#ifdef RC_ALIGN_CONDITIONS
+		{
+			wo_heap_stats hs;
+			wo_heap_get_stats(&hs);
+			if (hs.failures)
+				wo_preparse_align = 0;         /* ran out of memory: retry without the padding */
+		}
+#endif
+		g_retry_at = g_clock_ms() + 10000;   /* (the compressed download is short) */
 	}
 }
 
@@ -397,14 +426,15 @@ void wo_core_init(rc_client_read_memory_func_t read_memory, char *resp_buf, size
 	size_t n;
 	memset(&g_st, 0, sizeof g_st);
 	g_st.step = "starting";
-	g_resp = resp_buf;
-	g_resp_cap = resp_cap;
+	g_resp = g_resp_fixed = resp_buf;
+	g_resp_cap = g_resp_fixed_cap = resp_cap;
 	g_st.resp_cap = (uint32_t)resp_cap;
 	g_clock_ms = clock_ms;
 	g_client = rc_client_create(read_memory, server_call);
 	rc_client_enable_logging(g_client, RC_CLIENT_LOG_LEVEL_WARN, log_message);
 	rc_client_set_event_handler(g_client, event_handler);
 	rc_client_set_hardcore_enabled(g_client, 0);
+	g_client->state.allow_leaderboards_in_softcore = WO_LB_TEST;
 	/* rcheevos' default clock divides by CLOCKS_PER_SEC / 1000, which is 0 with
 	 * the ARM toolchain's C library (CLOCKS_PER_SEC 100): GCC turns that into a
 	 * trap instruction, and the first call (as a game finishes loading) halted
@@ -437,6 +467,11 @@ void wo_core_start(const char *user, const char *token, const char *game_hash)
 	copy_str(g_token, sizeof g_token, token);
 	copy_str(g_hash, sizeof g_hash, game_hash);
 	start_login();
+}
+
+void wo_core_set_peek(uint32_t (*peek)(uint32_t address, uint32_t num_bytes, void *ud))
+{
+	g_client->state.legacy_peek = peek;     /* every memref and pointer-chain read goes through it */
 }
 
 void wo_core_set_unlock_hook(void (*hook)(uint32_t id, uint32_t points))
@@ -518,13 +553,27 @@ void wo_net_begin_body(void)
 	if (g_slim_on) {
 		g_streaming = 1;                      /* first: from here the frame thread leaves rcheevos alone */
 		slim_init(&g_slim);
+		/* (and the heap: so the buffer can come from it and grow, while the game data's
+		 * logic is parsed into it too; the filtered data is usually far smaller than 176 KB) */
+		if (!g_resp_heap) {                   /* (a retried download keeps the one it has) */
+			g_resp_heap = (char *)malloc(WO_RESP_STEP);
+			if (g_resp_heap) {
+				g_resp = g_resp_heap;
+				g_resp_cap = WO_RESP_STEP;
+			}
+		}
 		g_scratch = (char *)malloc(WO_SCRATCH);
 		if (g_scratch) {
 			wo_preparse_begin(g_client);
 			g_slim.parse = wo_preparse_one;
+			g_slim.parse_lb = wo_preparse_lb_one;
+			/* leaderboards only activate in hardcore: in softcore they would just cost
+			 * parse time, memory and a memory refresh every check */
+			g_slim.keep_lb = WO_KEEP_LB && (rc_client_get_hardcore_enabled(g_client) || WO_LB_TEST);
 			g_slim.scratch = g_scratch;
 			g_slim.scratch_cap = WO_SCRATCH;
 		}
+		g_slim.drop_fields = 1;             /* (rcheevos built with RC_API_SLIM_FIELDS) */
 		g_slim.unlocked = g_unl;              /* stays allocated until the game has loaded */
 		g_slim.n_unlocked = g_n_unl;
 		g_slim.rp_text = WO_RP_TEXT[0] ? WO_RP_TEXT : 0;
@@ -537,8 +586,20 @@ int wo_net_sink(void *ctx, const char *data, size_t n)
 {
 	(void)ctx;
 	g_body_in += (uint32_t)n;
-	if (g_resp_len + n + 1 > g_resp_cap)
-		return 1;                          /* too big for the buffer */
+	if (g_resp_len + n + 1 > g_resp_cap) {
+		size_t cap = g_resp_cap;
+		char *p;
+		if (!g_resp_heap || !g_slim_on)
+			return 1;                      /* too big for the buffer */
+		while (g_resp_len + n + 1 > cap) cap += WO_RESP_STEP;
+		if (cap > WO_RESP_MAX)
+			return 1;
+		p = (char *)realloc(g_resp_heap, cap); /* (only the network thread is in the heap now) */
+		if (!p)
+			return 1;
+		g_resp = g_resp_heap = p;
+		g_resp_cap = cap;
+	}
 	if (g_slim_on) {                       /* filter: output never longer than input */
 		n = slim_feed(&g_slim, data, n, g_resp + g_resp_len);
 		if (g_slim.retract) {              /* a too-long rich presence script taken back out */

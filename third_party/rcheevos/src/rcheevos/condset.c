@@ -205,6 +205,10 @@ static void rc_update_condition_pause_remember(rc_condset_t* self) {
   }
 }
 
+#ifdef RC_ALIGN_CONDITIONS
+int g_rc_align_conditions = 0;
+#endif
+
 rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
   rc_condset_with_trailing_conditions_t* condset_with_conditions;
   rc_condset_t local_condset;
@@ -246,6 +250,17 @@ rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
   local_condset.num_indirect_conditions = 0;
 #endif
 
+#ifdef RC_ALIGN_CONDITIONS
+  /* put the 32-byte condition records on 32-byte cache lines (one line fill each, not
+   * two). The padding depends on the offset, so both parse passes must reach here with the
+   * same offsets. That is only so when the memrefs live outside the buffer: a trigger or
+   * rich presence parsed with its own memrefs would overrun it. wo_preparse.c therefore
+   * sets the flag around its own two passes only, and aligns the buffer itself. */
+  if (g_rc_align_conditions && sizeof(rc_condition_t) == 32) {
+    const int32_t head = RC_OFFSETOF((*(rc_condset_with_trailing_conditions_t*)NULL), conditions);
+    parse->offset += (int32_t)((0u - (uint32_t)(parse->offset + head)) & 31u);
+  }
+#endif
   condset_with_conditions = RC_ALLOC_WITH_TRAILING(rc_condset_with_trailing_conditions_t,
                                                    rc_condition_t, conditions, result, parse);
   if (parse->offset < 0)
@@ -440,11 +455,32 @@ rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse) {
   *next = NULL;
 
   self->has_pause = self->num_pause_conditions > 0;
+#ifdef RC_COND_SKIP
+  self->purity = 0;
+#endif
+#ifdef RC_GROUP_CACHE
+  self->gc_out = 0;
+  self->gc_frame = 0;
+#endif
   if (self->has_pause && parse->buffer && parse->remember.type != RC_OPERAND_NONE)
     rc_update_condition_pause_remember(self);
 
   return self;
 }
+
+#ifdef RC_RESET_SKIP
+rc_condition_t* g_rc_tally[RC_TALLY_MAX];
+uint32_t g_rc_tally_n;
+uint8_t g_rc_hits_moved;
+#define RC_TALLY(cond, hot) do { \
+    if (++RC_CUR_HITS(cond, hot) == 1) { \
+      if (g_rc_tally_n < RC_TALLY_MAX) g_rc_tally[g_rc_tally_n] = (cond); \
+      ++g_rc_tally_n; \
+    } \
+    if (RC_HITS_MATTER(cond)) g_rc_hits_moved = 1; } while (0)
+#else
+#define RC_TALLY(cond, hot) (++RC_CUR_HITS(cond, hot))
+#endif
 
 static uint8_t rc_condset_evaluate_condition_no_add_hits(rc_condition_t* condition, rc_eval_state_t* eval_state RC_HOTP) {
   /* evaluate the current condition */
@@ -457,12 +493,17 @@ static uint8_t rc_condset_evaluate_condition_no_add_hits(rc_condition_t* conditi
     hot->flags = (uint8_t)((hot->flags & ~0x03) | (cond_valid & 0x01));
   else
 #endif
+  if (condition->is_true != cond_valid)   /* (an unneeded store costs a cache write-back) */
     condition->is_true = cond_valid;
 
   if (eval_state->reset_next) {
     /* previous ResetNextIf resets the hit count on this condition and prevents it from being true */
     eval_state->was_cond_reset |= (RC_CUR_HITS(condition, hot) != 0);
 
+#ifdef RC_RESET_SKIP
+    if (RC_CUR_HITS(condition, hot) != 0 && RC_HITS_MATTER(condition))
+      g_rc_hits_moved = 1;
+#endif
     RC_CUR_HITS(condition, hot) = 0;
     cond_valid = 0;
   }
@@ -477,11 +518,11 @@ static uint8_t rc_condset_evaluate_condition_no_add_hits(rc_condition_t* conditi
 
       if (!RC_HAS_TARGET(condition, hot)) {
         /* no target hit count, just keep tallying */
-        ++RC_CUR_HITS(condition, hot);
+        RC_TALLY(condition, hot);
       }
       else if (RC_CUR_HITS(condition, hot) < condition->required_hits) {
         /* target hit count hasn't been met, tally and revalidate - only true if hit count becomes met */
-        ++RC_CUR_HITS(condition, hot);
+        RC_TALLY(condition, hot);
         cond_valid = (RC_CUR_HITS(condition, hot) == condition->required_hits);
       }
       else {
@@ -521,6 +562,7 @@ static uint32_t rc_condset_evaluate_total_hits(rc_condition_t* condition, rc_eva
 }
 
 static uint8_t rc_condset_evaluate_condition(rc_condition_t* condition, rc_eval_state_t* eval_state RC_HOTP) {
+  RC_COUNT(g_rc_n_cond);
   uint8_t cond_valid = rc_condset_evaluate_condition_no_add_hits(condition, eval_state RC_HOTA(hot));
 
   if (eval_state->add_hits != 0 && RC_HAS_TARGET(condition, hot)) {
@@ -799,7 +841,159 @@ static void rc_sync_hot_to_cold(rc_condset_t* self) {
 }
 #endif
 
+#ifdef RC_COND_SKIP
+#ifdef RC_GROUP_CACHE
+/* ===========================================================================
+ * Group cache (RC_GROUP_CACHE). A group with no hit target, AddHits/SubHits or
+ * Measured (RC_CS_PURE_STATELESS) computes its result, pause, primed and reset
+ * flags from the values it reads alone. If none of those values changed since
+ * the evaluation that produced the kept result (nor, for a Delta, on that
+ * evaluation's own frame, since its Delta then still held the older value),
+ * evaluating again gives the same outputs: hand them back instead. Each value
+ * carries the g_rc_frame of its last change (rc_memref_value_t.stamp). Only the
+ * untargeted hit tallies (never part of the logic) don't advance on such frames.
+ * Recall operands were resolved at parse to a memref or a constant.
+ * =========================================================================== */
+volatile int g_rc_group_cache = 1;
+uint32_t g_rc_frame = 1;
+uint32_t g_rc_gc_hits = 0;
+#ifdef RC_GC_STATS
+uint32_t g_rc_gc_dirty, g_rc_gc_inel, g_rc_gc_never, g_rc_gc_ht_clean;
+#endif
+
+#define RC_GC_KEPT     0x01
+#define RC_GC_TRUE     0x02
+#define RC_GC_PAUSED   0x04
+#define RC_GC_PRIMED   0x08
+#define RC_GC_RESET    0x10
+#define RC_GC_CRESET   0x20
+#define RC_GC_HITS     0x40
+
+static uint8_t rc_gc_scan_operand(const rc_operand_t* op) {
+  uint8_t type = op->type;
+  if (type == RC_OPERAND_RECALL) {
+    type = op->memref_access_type;
+    if (!rc_operand_type_is_memref(type))
+      return (type == RC_OPERAND_CONST || type == RC_OPERAND_FP) ? 0 : RC_CS_GC_NEVER;
+  }
+  else if (!rc_operand_type_is_memref(type))
+    return (type == RC_OPERAND_FUNC) ? RC_CS_GC_NEVER : 0;
+  return (type == RC_OPERAND_DELTA) ? RC_CS_GC_DELTA : 0;
+}
+
+static uint8_t rc_gc_scan(rc_condset_t* self) {
+  const rc_condition_t* c = rc_condset_get_conditions(self);
+  const rc_condition_t* e = c + self->num_pause_conditions + self->num_reset_conditions +
+      self->num_hittarget_conditions + self->num_measured_conditions + self->num_other_conditions;
+  uint8_t p = 0;
+  for (; c < e; ++c)
+    p |= rc_gc_scan_operand(&c->operand1) | rc_gc_scan_operand(&c->operand2);
+  return p;
+}
+
+/* 1 if no value the group reads changed after frame lim */
+static int rc_gc_clean(rc_condset_t* self, uint32_t lim) {
+  const rc_condition_t* c = rc_condset_get_conditions(self);
+  const rc_condition_t* e = c + self->num_pause_conditions + self->num_reset_conditions +
+      self->num_other_conditions;   /* (stateless: no hit target or measured conditions) */
+  for (; c < e; ++c) {
+    const rc_memref_t* m = c->operand1.value.memref;
+    if ((rc_operand_type_is_memref(c->operand1.type) || c->operand1.type == RC_OPERAND_RECALL) && m &&
+        rc_operand_type_is_memref(c->operand1.type == RC_OPERAND_RECALL ? c->operand1.memref_access_type : c->operand1.type) &&
+        m->value.stamp > lim)
+      return 0;
+    m = c->operand2.value.memref;
+    if ((rc_operand_type_is_memref(c->operand2.type) || c->operand2.type == RC_OPERAND_RECALL) && m &&
+        rc_operand_type_is_memref(c->operand2.type == RC_OPERAND_RECALL ? c->operand2.memref_access_type : c->operand2.type) &&
+        m->value.stamp > lim)
+      return 0;
+  }
+  return 1;
+}
+#endif
+
+uint8_t rc_condset_purity(rc_condset_t* self) {
+  if (!self->purity) {
+    const rc_condition_t* c;
+    uint8_t p = RC_CS_PURE_COMPUTED | RC_CS_PURE_ALT | RC_CS_PURE_STATELESS;
+    if (self->num_measured_conditions)
+      p &= (uint8_t)~(RC_CS_PURE_ALT | RC_CS_PURE_STATELESS);
+    if (self->num_pause_conditions || self->num_reset_conditions || self->num_hittarget_conditions)
+      p &= (uint8_t)~RC_CS_PURE_ALT;
+    for (c = self->conditions; c != NULL; c = c->next) {
+      if (c->required_hits != 0 || c->type == RC_CONDITION_ADD_HITS || c->type == RC_CONDITION_SUB_HITS ||
+          c->type == RC_CONDITION_MEASURED || c->type == RC_CONDITION_MEASURED_IF)
+        p &= (uint8_t)~(RC_CS_PURE_ALT | RC_CS_PURE_STATELESS);
+    }
+#ifdef RC_GROUP_CACHE
+    p |= rc_gc_scan(self);
+#endif
+    self->purity = p;
+  }
+  return self->purity;
+}
+#endif
+
+static int rc_test_condset_body(rc_condset_t* self, rc_eval_state_t* eval_state);
+
 int rc_test_condset(rc_condset_t* self, rc_eval_state_t* eval_state) {
+#ifdef RC_GROUP_CACHE
+  /* (the reset/hit flags are only ever set, never read, inside a group whose
+   * evaluation can short-circuit and has no hit target or measured condition) */
+  if (g_rc_group_cache && eval_state->can_short_curcuit &&
+      (rc_condset_purity(self) & (RC_CS_PURE_STATELESS | RC_CS_GC_NEVER)) == RC_CS_PURE_STATELESS) {
+    uint8_t out = self->gc_out;
+    const uint8_t was_reset = eval_state->was_reset, was_cond_reset = eval_state->was_cond_reset,
+                  has_hits = eval_state->has_hits;
+    int ret;
+    if ((out & RC_GC_KEPT) &&
+        rc_gc_clean(self, self->gc_frame - ((self->purity & RC_CS_GC_DELTA) ? 1u : 0u))) {
+      RC_COUNT(g_rc_n_group);
+      ++g_rc_gc_hits;
+      eval_state->measured_value.type = RC_VALUE_TYPE_NONE;
+      eval_state->measured_from_hits = 0;
+      eval_state->is_true = (out & RC_GC_TRUE) ? 1 : 0;
+      eval_state->is_paused = (out & RC_GC_PAUSED) ? 1 : 0;
+      eval_state->is_primed = (out & RC_GC_PRIMED) ? 1 : 0;
+      if (self->num_pause_conditions)
+        self->is_paused = eval_state->is_paused;
+      if (out & RC_GC_RESET) eval_state->was_reset = 1;
+      if (out & RC_GC_CRESET) eval_state->was_cond_reset = 1;
+      if (out & RC_GC_HITS) eval_state->has_hits = 1;
+      return eval_state->is_true;
+    }
+#ifdef RC_GC_STATS
+    ++g_rc_gc_dirty;
+#endif
+    eval_state->was_reset = eval_state->was_cond_reset = eval_state->has_hits = 0;
+    ret = rc_test_condset_body(self, eval_state);
+    out = RC_GC_KEPT;
+    if (ret) out |= RC_GC_TRUE;
+    if (eval_state->is_paused) out |= RC_GC_PAUSED;
+    if (eval_state->is_primed) out |= RC_GC_PRIMED;
+    if (eval_state->was_reset) out |= RC_GC_RESET;
+    if (eval_state->was_cond_reset) out |= RC_GC_CRESET;
+    if (eval_state->has_hits) out |= RC_GC_HITS;
+    self->gc_out = out;
+    self->gc_frame = g_rc_frame;
+    eval_state->was_reset |= was_reset;
+    eval_state->was_cond_reset |= was_cond_reset;
+    eval_state->has_hits |= has_hits;
+    return ret;
+  }
+#ifdef RC_GC_STATS
+  if (rc_condset_purity(self) & RC_CS_GC_NEVER) ++g_rc_gc_never;
+  else {
+    ++g_rc_gc_inel;
+    if (self->gc_frame && rc_gc_clean(self, self->gc_frame - 1)) ++g_rc_gc_ht_clean;
+    self->gc_frame = g_rc_frame;
+  }
+#endif
+#endif
+  return rc_test_condset_body(self, eval_state);
+}
+
+static int rc_test_condset_body(rc_condset_t* self, rc_eval_state_t* eval_state) {
   rc_condition_t* conditions;
 #ifdef RC_EVAL_PLAN
   rc_eval_hot_t* hot;
@@ -811,6 +1005,7 @@ int rc_test_condset(rc_condset_t* self, rc_eval_state_t* eval_state) {
     rc_build_eval_hot(self);
 #endif
 
+  RC_COUNT(g_rc_n_group);
   /* reset the processing state before processing each condset. do not reset the result state. */
   eval_state->measured_value.type = RC_VALUE_TYPE_NONE;
   eval_state->add_hits = 0;
@@ -884,6 +1079,10 @@ int rc_test_condset(rc_condset_t* self, rc_eval_state_t* eval_state) {
     if (eval_state->was_reset) {
       int i;
       for (i = 0; i < self->num_measured_conditions; ++i) {
+#ifdef RC_RESET_SKIP
+        if (conditions[i].current_hits)
+          g_rc_hits_moved = 1;
+#endif
         conditions[i].current_hits = 0;
 #ifdef RC_EVAL_PLAN
         if (hot) hot[i].current_hits = 0;

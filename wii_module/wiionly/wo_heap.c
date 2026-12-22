@@ -161,8 +161,18 @@ void *wo_realloc(void *p, size_t n)
 	have = BSIZE(h);
 	need = ((uint32_t)n + HSIZE + 7u) & ~7u;
 	if (need < 16) need = 16;
-	if (need <= have)
-		return p;                              /* shrinking: keep the block */
+	if (need <= have) {                        /* shrinking: give the tail back */
+		if (have - need >= 64) {
+			hdr *r = (hdr *)((uint8_t *)h + need), *after;
+			r->size = (have - need) | USED;
+			r->prev = need;
+			after = next_in(r, end);
+			if (after) after->prev = have - need;
+			h->size = need | USED;
+			wo_free(r + 1);                        /* (merges with a free block after it) */
+		}
+		return p;
+	}
 	nx = next_in(h, end);
 	if (nx && !(nx->size & USED) && have + nx->size >= need) {
 		/* grow into the free block after this one */

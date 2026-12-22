@@ -6,6 +6,8 @@
  * but still valid JSON, so the full answer never has to be in memory:
  *
  *   - every "Leaderboards" array becomes []        (leaderboards only submit in hardcore)
+ *     unless keep_lb is set; then, with parse_lb, each leaderboard's logic ("Mem")
+ *     is handed over like an achievement's and replaced by "#<token>"
  *   - inside achievements and leaderboards, "Title", "Description", "Author",
  *     "BadgeName", "BadgeURL" and "BadgeLockedURL" become ""   (text and pictures for a screen)
  *
@@ -20,6 +22,9 @@
  *     With rp_max, a script up to rp_max bytes is kept as it is: it's passed
  *     through, and once it passes rp_max it's taken back out (retract) and
  *     replaced like a dropped one.
+ *
+ *   - drop_fields: those fields, plus "Rarity", "RarityHardcore", "Created" and
+ *     "Modified", are taken out entirely, separator and name included
  *
  * Kept: IDs, points, flags, the logic of achievements still to get, and the
  * game's title. The fields stay present because rcheevos requires them.
@@ -49,6 +54,13 @@ static int is_unlocked(const slim_t *s, unsigned long id)
 
 static unsigned slen(const char *t) { unsigned n = 0; while (t[n]) n++; return n; }
 
+static int drop_key(const slim_t *s)
+{
+	return key_is(s, "Title") || key_is(s, "Description") || key_is(s, "Author") ||
+	       key_is(s, "BadgeName") || key_is(s, "BadgeURL") || key_is(s, "BadgeLockedURL") ||
+	       key_is(s, "Rarity") || key_is(s, "RarityHardcore") || key_is(s, "Created") || key_is(s, "Modified");
+}
+
 static int text_key(const slim_t *s)
 {
 	return key_is(s, "Title") || key_is(s, "Description") || key_is(s, "Author") ||
@@ -65,6 +77,7 @@ void slim_init(slim_t *s)
 size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 {
 	size_t i, o = 0;
+	size_t base = s->total;                /* (net output before this call; minus s->retract, plus o, is "now") */
 	if (s->skip == 6)
 		s->rp_base = s->cap_len;          /* the script's bytes so far are all in earlier output */
 	for (i = 0; i < n; i++) {
@@ -93,7 +106,7 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 				}
 				s->scratch[dlen] = 0;
 				if (s->cap_esc != 2)               /* (\uXXXX: left as text) */
-					t = s->parse(s->parse_ctx, s->scratch, dlen);
+					t = (s->cap_lb ? s->parse_lb : s->parse)(s->parse_ctx, s->scratch, dlen);
 				if (t >= 0) {
 					unsigned v = (unsigned)t;
 					char d[10];
@@ -133,6 +146,19 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 				s->skip = 0;
 				s->n_kept++;
 			}
+			continue;
+		}
+
+		if (s->skip == 7) {               /* a dropped number, null or true/false */
+			if (c != ',' && c != '}' && c != ']')
+				continue;
+			s->skip = 0;                      /* its end: read on as usual */
+		}
+
+		if (s->skip == 8) {               /* a dropped string: nothing written, not even quotes */
+			if (s->esc) s->esc = 0;
+			else if (c == '\\') s->esc = 1;
+			else if (c == '"') { s->in_str = 0; s->skip = 0; }
 			continue;
 		}
 
@@ -201,6 +227,8 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 		}
 		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
 			continue;
+		if (c == ',' && s->depth == 5)
+			s->comma_abs = base - s->retract + o - 1;   /* a field may follow */
 		if (c == ':' && s->after_str) {   /* the string just read was a key */
 			s->after_str = 0;
 			s->value_next = 1;
@@ -211,8 +239,23 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 			s->value_next = 0;
 			/* depth: 1 = top object, 2 = Sets, 3 = a set, 4 = Achievements/Leaderboards, 5 = one of them */
 			if (c == '[' && s->depth == 3 && key_is(s, "Leaderboards")) {
-				s->skip = 1;               /* keep the '[' just written, drop the rest */
-				s->skip_depth = 1;
+				if (s->keep_lb)
+					s->in_lb = 1;              /* until the array closes (depth back to 3) */
+				else {
+					s->skip = 1;           /* keep the '[' just written, drop the rest */
+					s->skip_depth = 1;
+					continue;
+				}
+			}
+			if (s->drop_fields && s->depth == 5 && s->comma_abs != (size_t)-1 && drop_key(s) &&
+			    (c == '"' || c == '-' || (c >= '0' && c <= '9') || c == 'n' || c == 't' || c == 'f')) {
+				/* take out ',"Name":' and the value's first character, all written already */
+				size_t n = base - s->retract + o - s->comma_abs;
+				if (n <= o) o -= n;
+				else { s->retract += n - o; o = 0; }  /* partly in earlier output */
+				s->comma_abs = (size_t)-1;
+				if (c == '"') { s->skip = 8; s->in_str = 1; }
+				else s->skip = 7;
 				continue;
 			}
 			if (c == '"' && s->depth >= 5 && text_key(s)) {
@@ -238,6 +281,15 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 				s->in_str = 1;
 				s->cap_len = 0;
 				s->cap_esc = 0;
+				s->cap_lb = 0;
+				continue;
+			}
+			if (c == '"' && s->depth == 5 && s->in_lb && key_is(s, "Mem") && s->parse_lb && s->scratch_cap > 1) {
+				s->skip = 5;               /* a leaderboard's logic: the same, with parse_lb */
+				s->in_str = 1;
+				s->cap_len = 0;
+				s->cap_esc = 0;
+				s->cap_lb = 1;
 				continue;
 			}
 			if (c == '"' && s->depth == 1 && key_is(s, "RichPresencePatch") && s->rp_text) {
@@ -252,9 +304,15 @@ size_t slim_feed(slim_t *s, const char *in, size_t n, char *out)
 		if (c == '"') { s->in_str = 1; s->key_len = 0; continue; }
 		if (c == '{' || c == '[') {
 			s->depth++;
-			if (c == '{' && s->depth == 5) s->cur_id = 0;   /* a new achievement: no ID read yet */
+			if (c == '{' && s->depth == 5) {
+				s->cur_id = 0;                 /* a new achievement: no ID read yet */
+				s->comma_abs = (size_t)-1;     /* and no separator in it yet */
+			}
 		}
-		else if (c == '}' || c == ']') s->depth--;
+		else if (c == '}' || c == ']') {
+			if (--s->depth == 3) s->in_lb = 0;
+		}
 	}
+	s->total = base - s->retract + o;
 	return o;
 }

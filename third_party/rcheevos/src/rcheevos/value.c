@@ -320,6 +320,7 @@ static void rc_update_value_memrefs(rc_value_t* self, rc_peek_t peek, void* ud) 
 }
 
 int rc_evaluate_value_typed(rc_value_t* self, rc_typed_value_t* value, rc_peek_t peek, void* ud) {
+  RC_COUNT(g_rc_n_value);
   rc_eval_state_t eval_state;
   rc_condset_t* condset;
   int valid = 0;

@@ -12,4 +12,7 @@ typedef struct {
 
 void wo_map_add_to_heap(wo_map_result *r);
 u32  wo_map_state(u32 i);
+/* cache check: out[0] = CP15 control register; then for each address in a[]
+ * (n of them), its page descriptor (L2 entry if the section is coarse, else L1) */
+void wo_map_probe(const u32 *a, u32 n, u32 *out);
 #endif

@@ -95,7 +95,8 @@ def main() -> int:
                                         "BR_RDRAND", "BR_AES_X86NI", "BR_SSE2", "BR_POWER8", "BR_amd64", "BR_i386",
                                         "BR_BE_UNALIGNED", "BR_LE_UNALIGNED", "BR_64", "BR_ARMEL_CORTEXM_GCC",
                                         "BR_INT128", "BR_UMUL128")]
-    rc_defs = ["-DRC_NO_THREADS", "-DRC_COMPACT_OPERAND", "-DRC_JSON_INPLACE", "-DRC_DROP_INDIRECT_CONDITIONS", "-DRC_CLIENT_PREPARSED_TRIGGERS", "-DRC_CLIENT_RICH_PRESENCE_GATE", "-DRC_DISABLE_LUA", "-DNDEBUG"]
+    rc_defs = ["-DRC_NO_THREADS", "-DRC_COMPACT_OPERAND", "-DRC_JSON_INPLACE", "-DRC_DROP_INDIRECT_CONDITIONS", "-DRC_CLIENT_PREPARSED_TRIGGERS", "-DRC_CLIENT_RICH_PRESENCE_GATE", "-DRC_API_SLIM_FIELDS", "-DRC_INCREMENTAL_UPD", "-DRC_SHORT_CIRCUIT", "-DRC_DIRTY_EVAL", "-DRC_FAST_INDIRECT", "-DRC_CLIENT_LOG_WARN_ONLY", "-DRC_COND_SKIP", "-DRC_RESET_SKIP", "-DRC_ALIGN_CONDITIONS", "-DRC_FIXPOINT_SKIP", "-DRC_FAST_FLOAT", "-DRC_EVAL_COUNTS", "-DRC_NO_RESOLVE_PROFILE", "-DRC_DISABLE_LUA", "-DNDEBUG"]
+    rc_defs += os.environ.get("WO_EXTRA_DEFS", "").split()   # (experiments)
     inc_rc = ["-I", os.path.join(RC, "include"), "-I", os.path.join(RC, "src"), "-I", RC,
               "-I", os.path.join(NATIVE, "pc_compat")]
     inc_bear = ["-I", os.path.join(BEAR, "inc"), "-I", os.path.join(BEAR, "src")]
@@ -113,9 +114,11 @@ def main() -> int:
                 if os.path.basename(f) != "consoleinfo.c"]          # (Wii only: wo_consoleinfo.c)
     rc_srcs += [os.path.join(HERE, "wo_consoleinfo.c")]
     rc_srcs += [os.path.join(RC, "src", "rhash", "md5.c"), os.path.join(NATIVE, "rc_game_arena_pc.c")]
+    hot = os.environ.get("WO_HOT_FILES", "").split()          # (experiments: files built with WO_HOT_FLAGS)
     for f in rc_srcs:
+        extra = os.environ.get("WO_HOT_FLAGS", "").split() if os.path.basename(f) in hot else []
         jobs.append((f, "rc_" + os.path.splitext(os.path.basename(f))[0],
-                     ["-std=gnu99", "-include", os.path.join(HERE, "wo_rc_prefix.h")] + rc_defs + inc_rc))
+                     ["-std=gnu99", "-include", os.path.join(HERE, "wo_rc_prefix.h")] + rc_defs + inc_rc + extra))
     def sf_wanted(b: str) -> bool:
         # only 32- and 64-bit floats; the M (memory-operand) variants are for builds without fast 64-bit ints
         if any(k in b for k in ("F128", "f128", "extF80", "F80", "F16", "f16")):
@@ -127,7 +130,7 @@ def main() -> int:
             pre = "sf86_" if os.path.basename(os.path.dirname(f)) == "8086" else "sf_"
             jobs.append((f, pre + os.path.splitext(b)[0], ["-std=gnu99", "-DSOFTFLOAT_FAST_INT64"] + inc_sf))
     jobs.append((os.path.join(HERE, "wo_float.c"), "wo_float", ["-std=gnu99", "-DSOFTFLOAT_FAST_INT64"] + inc_sf))
-    for f in ("wo_core.c", "wo_preparse.c", "wo_heap.c", "wo_libc.c", "wo_libgcc.c"):
+    for f in ("wo_core.c", "wo_preparse.c", "wo_heap.c", "wo_libc.c", "wo_libgcc.c", "wo_inflate.c"):
         jobs.append((os.path.join(HERE, f), os.path.splitext(f)[0],
                      ["-std=gnu99", "-include", os.path.join(HERE, "wo_rc_prefix.h")] + rc_defs + inc_rc + inc_mod))
     jobs.append((os.path.join(MOD, "feas", "json_slim.c"), "json_slim", ["-std=gnu99"]))
@@ -185,7 +188,7 @@ def main() -> int:
         return -1
 
     # pass 1: code region as big as it can be, to measure; pass 2: exact (4 KB pages)
-    r = link(0x20000)
+    r = link(0x21000)   # (leaves 12 KB for data: the big buffers live in MLOAD's area)
     if r.returncode:
         print((r.stdout + r.stderr)[-6000:])
         return r.returncode

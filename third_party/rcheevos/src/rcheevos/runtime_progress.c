@@ -611,6 +611,9 @@ static int rc_runtime_progress_read_trigger(rc_runtime_progress_t* progress, rc_
 
   trigger->state = (char)rc_runtime_progress_read_uint(progress);
   trigger->measured_value = rc_runtime_progress_read_uint(progress);
+#ifdef RC_RESET_SKIP
+  trigger->hits_maybe = 1;   /* restored hit counts may be non-zero */
+#endif
 
   if (trigger->requirement) {
     result = rc_runtime_progress_read_condset(progress, trigger->requirement);

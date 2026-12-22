@@ -180,11 +180,34 @@ int rc_evaluate_lboard(rc_lboard_t* self, int32_t* value, rc_peek_t peek, void* 
 
   if (self->state == RC_LBOARD_STATE_INACTIVE || self->state == RC_LBOARD_STATE_DISABLED)
     return RC_LBOARD_STATE_INACTIVE;
+  RC_COUNT(g_rc_n_lb);
+  if (self->state == RC_LBOARD_STATE_STARTED)
+    RC_COUNT(g_rc_n_lb_started);
 
+#ifdef RC_COND_SKIP
+  if (g_rc_cond_skip) {
+    /* Each result is used only in some states (see the switch below). A stateless
+     * trigger (rc_trigger_is_stateless) whose result is unused this frame is not
+     * evaluated: that changes only untargeted tallies. Hit-counting triggers are
+     * still tested every frame. */
+    const int started = (self->state == RC_LBOARD_STATE_STARTED);
+    int need_rest;
+    start_ok = (started && rc_trigger_is_stateless(&self->start)) ? 0 :
+               rc_test_trigger(&self->start, peek, peek_ud, unused_L);
+    need_rest = started || (self->state == RC_LBOARD_STATE_ACTIVE && start_ok);
+    cancel_ok = (!need_rest && rc_trigger_is_stateless(&self->cancel)) ? 0 :
+                rc_test_trigger(&self->cancel, peek, peek_ud, unused_L);
+    submit_ok = (!need_rest && rc_trigger_is_stateless(&self->submit)) ? 0 :
+                rc_test_trigger(&self->submit, peek, peek_ud, unused_L);
+  }
+  else
+#endif
+  {
   /* these are always tested once every frame, to ensure hit counts work properly */
   start_ok = rc_test_trigger(&self->start, peek, peek_ud, unused_L);
   cancel_ok = rc_test_trigger(&self->cancel, peek, peek_ud, unused_L);
   submit_ok = rc_test_trigger(&self->submit, peek, peek_ud, unused_L);
+  }
 
   switch (self->state)
   {

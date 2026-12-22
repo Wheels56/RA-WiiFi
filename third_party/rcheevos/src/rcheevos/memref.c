@@ -624,7 +624,23 @@ static float rc_build_float(uint32_t mantissa_bits, int32_t exponent, int sign) 
   return (sign) ? (float)-dbl : (float)dbl;
 }
 
+#ifdef RC_FAST_FLOAT
+/* On an IEEE 754 machine the 32 bits already are the float: no rebuild (on the Wii's
+ * ARM, without an FPU, rc_build_float's double math was ~5% of a race check). Same
+ * value for every input but NaN payloads (NaN compares the same either way). */
+static float rc_bits_to_float(uint32_t u) {
+  union { uint32_t u; float f; } c;
+  c.u = u;
+  return c.f;
+}
+#endif
+
 static void rc_transform_memref_float(rc_typed_value_t* value) {
+#ifdef RC_FAST_FLOAT
+  value->value.f32 = rc_bits_to_float(value->value.u32);
+  value->type = RC_VALUE_TYPE_FLOAT;
+  return;
+#endif
   /* decodes an IEEE 754 float */
   const uint32_t mantissa = (value->value.u32 & 0x7FFFFF);
   const int32_t exponent = (int32_t)((value->value.u32 >> 23) & 0xFF) - 127;
@@ -634,6 +650,12 @@ static void rc_transform_memref_float(rc_typed_value_t* value) {
 }
 
 static void rc_transform_memref_float_be(rc_typed_value_t* value) {
+#ifdef RC_FAST_FLOAT
+  const uint32_t u = value->value.u32;
+  value->value.f32 = rc_bits_to_float((u >> 24) | ((u >> 8) & 0xFF00u) | ((u & 0xFF00u) << 8) | (u << 24));
+  value->type = RC_VALUE_TYPE_FLOAT;
+  return;
+#endif
   /* decodes an IEEE 754 float in big endian format */
   const uint32_t mantissa = ((value->value.u32 & 0xFF000000) >> 24) |
                             ((value->value.u32 & 0x00FF0000) >> 8) |
@@ -942,12 +964,16 @@ void rc_update_memref_value(rc_memref_value_t* memref, uint32_t new_value) {
   if (g_rc_undo_ptr && (memref->changed || memref->value != new_value))
     rc_undo_note(memref);
   if (memref->value == new_value) {
-    memref->changed = 0;
+    if (memref->changed)
+      memref->changed = 0;
   }
   else {
     memref->prior = memref->value;
     memref->value = new_value;
     memref->changed = 1;
+#ifdef RC_GROUP_CACHE
+    memref->stamp = g_rc_frame;
+#endif
   }
 }
 
@@ -986,6 +1012,20 @@ void rc_get_memref_value(rc_typed_value_t* value, rc_memref_t* memref, int opera
 
 uint32_t rc_get_modified_memref_value(const rc_modified_memref_t* memref, rc_peek_t peek, void* ud) {
   rc_typed_value_t value, modifier;
+
+#ifdef RC_FAST_INDIRECT
+  /* the common pointer step, "read at (pointer's current value) + constant": the same
+   * result as the general path below when the pointer reads as unsigned (unsigned +
+   * unsigned wraps, and converting unsigned to unsigned is a no-op), without the
+   * generic operand evaluation and typed-value arithmetic */
+  if (memref->modifier_type == RC_OPERATOR_INDIRECT_READ && memref->modifier.type == RC_OPERAND_CONST &&
+      memref->parent.type == RC_OPERAND_ADDRESS) {
+    rc_get_memref_value(&value, memref->parent.value.memref, RC_OPERAND_ADDRESS);
+    rc_transform_memref_value(&value, memref->parent.size);
+    if (value.type == RC_VALUE_TYPE_UNSIGNED)
+      return rc_peek_value(value.value.u32 + memref->modifier.value.num, memref->memref.value.size, peek, ud);
+  }
+#endif
 
   rc_evaluate_operand(&value, &memref->parent, NULL);
   rc_evaluate_operand(&modifier, &memref->modifier, NULL);

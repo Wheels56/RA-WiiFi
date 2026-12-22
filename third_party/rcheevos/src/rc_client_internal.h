@@ -110,6 +110,7 @@ typedef struct rc_client_achievement_info_t {
   rc_condition_t** dm_guards;
   uint8_t dm_count;
   uint8_t dm_settled;
+  uint8_t scan_run;    /* see rc_de_scan_hold */
 #endif
 } rc_client_achievement_info_t;
 
@@ -204,6 +205,7 @@ typedef struct rc_client_leaderboard_info_t {
   uint8_t eval_next;        /* 1 => force one more eval next frame (Delta settle) */
   uint8_t no_hits_trig;     /* 1 => start/submit/cancel carry no hit accrual */
   uint8_t no_hits_value;    /* 1 => value condsets carry no hit accrual */
+  uint8_t scan_run;         /* see rc_de_scan_hold */
 #endif
   /* 2-phase leaderboard frame (2026-10-13): the eval phase (parallel across both
    * cores) records the transition here; the serial apply phase consumes it. */
@@ -422,6 +424,21 @@ void rc_client_log_message(const rc_client_t* client, const char* message);
 #define RC_CLIENT_LOG_WARN(client, message) { if (client->state.log_level >= RC_CLIENT_LOG_LEVEL_WARN) rc_client_log_message(client, message); }
 #define RC_CLIENT_LOG_INFO(client, message) { if (client->state.log_level >= RC_CLIENT_LOG_LEVEL_INFO) rc_client_log_message(client, message); }
 #define RC_CLIENT_LOG_VERBOSE(client, message) { if (client->state.log_level >= RC_CLIENT_LOG_LEVEL_VERBOSE) rc_client_log_message(client, message); }
+
+#ifdef RC_CLIENT_LOG_WARN_ONLY
+ /* a client that never logs below WARN (the Wii-only module): drop the INFO and
+  * VERBOSE messages and the code that builds them */
+ #undef RC_CLIENT_LOG_INFO
+ #undef RC_CLIENT_LOG_VERBOSE
+ #define RC_CLIENT_LOG_INFO(client, message) { (void)(client); }
+ #define RC_CLIENT_LOG_VERBOSE(client, message) { (void)(client); }
+ #ifndef RC_NO_VARIADIC_MACROS
+  #undef RC_CLIENT_LOG_INFO_FORMATTED
+  #undef RC_CLIENT_LOG_VERBOSE_FORMATTED
+  #define RC_CLIENT_LOG_INFO_FORMATTED(client, format, ...) { (void)(client); }
+  #define RC_CLIENT_LOG_VERBOSE_FORMATTED(client, format, ...) { (void)(client); }
+ #endif
+#endif
 
 /* internals pulled from runtime.c */
 void rc_runtime_checksum(const char* memaddr, uint8_t* md5);

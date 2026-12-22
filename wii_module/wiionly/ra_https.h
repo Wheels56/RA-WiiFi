@@ -21,7 +21,12 @@ typedef struct {
 	uint32_t date_days;   /* server Date header, BearSSL day count (0 = none) */
 	uint32_t date_secs;
 	uint32_t resumed;     /* 1 = the previous TLS session was reused */
+	uint32_t gzip;        /* 1 = the reply came gzip-compressed (body_bytes counts it compressed) */
 } ra_https_result;
+
+/* A 32 KB scratch window (WO_INFLATE_WINDOW) to ask for gzip-compressed replies
+ * and decompress them as they arrive; NULL (the default) = plain replies. */
+void ra_https_set_gzip_window(unsigned char *window);
 
 /* TLS state, about 23 KB: let the caller place it (static on the PC, MLOAD's
  * area on the Wii). Zero it once at start: it keeps the last session between

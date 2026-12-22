@@ -17,6 +17,8 @@ void wo_core_start(const char *user, const char *token, const char *game_hash);
 void wo_core_frame(void);          /* once per game frame */
 void wo_core_idle(void);           /* when no frames are coming (e.g. loading) */
 void wo_core_set_unlock_hook(void (*hook)(uint32_t id, uint32_t points));
+/* replace rcheevos' memory peek (address, bytes, client) -> value, byte 0 lowest */
+void wo_core_set_peek(uint32_t (*peek)(uint32_t address, uint32_t num_bytes, void *ud));
 const char *wo_core_user_agent(void);
 void wo_core_cheats_found(void);   /* cheat codes loaded: hardcore off */
 

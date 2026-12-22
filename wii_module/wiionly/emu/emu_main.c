@@ -32,7 +32,7 @@ int main(void)
 	uint32_t n_resp = tbl[0], next = 0, i;
 	wo_net_req q;
 
-	wo_heap_init((void *)(WO_AREA_BASE + WO_TLS_SIZE + WO_RESP_SIZE), WO_HEAP_SIZE);
+	wo_heap_init((void *)(WO_AREA_BASE + WO_HEAP_OFF), WO_HEAP_SIZE);
 	wo_core_init(read_mem, (char *)(WO_AREA_BASE + WO_TLS_SIZE), WO_RESP_SIZE, clock_ms);
 	wo_core_set_unlock_hook(on_unlock);
 	wo_core_start("emu", "xxxxxxxxxxxxxxxx", "239aff994ae430e60f42a37e1e941f13");

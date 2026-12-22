@@ -112,7 +112,10 @@ extern uint32_t wo_unix_time(void);
 extern uint32_t wo_uptime_ms(void);
 time_t time(time_t *t) { time_t v = (time_t)wo_unix_time(); if (t) *t = v; return v; }
 clock_t clock(void) { return (clock_t)wo_uptime_ms(); }
-int64_t esp_timer_get_time(void) { return (int64_t)wo_uptime_ms() * 1000; }
+/* rcheevos' profiling clock: microseconds from the 1.898 MHz hardware timer
+ * (x 34529 / 65536 = / 1.898; wraps every 37 minutes, fine for differences) */
+extern uint32_t vi_read_hw_timer(void);
+int64_t esp_timer_get_time(void) { return (int64_t)(((uint64_t)vi_read_hw_timer() * 34529u) >> 16); }
 
 /* ---- fmod (value.c's float modulus): x - trunc(x / y) * y ---- */
 double wo_trunc(double v);
@@ -277,4 +280,15 @@ int sprintf(char *buf, const char *fmt, ...)
 	r = vsnprintf(buf, 0x7FFFFFFF, fmt, ap);
 	va_end(ap);
 	return r;
+}
+
+/* ---- GCC's atomic add (rc_client's dirty-eval counters): ARMv5 has no atomic
+ * instructions, and only the frame thread runs rcheevos' frame, so a plain add ---- */
+unsigned int __atomic_fetch_add_4(volatile void *p, unsigned int v, int order)
+{
+	volatile unsigned int *q = (volatile unsigned int *)p;
+	unsigned int old = *q;
+	(void)order;
+	*q = old + v;
+	return old;
 }

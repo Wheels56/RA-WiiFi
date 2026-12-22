@@ -69,6 +69,12 @@ void rc_parse_trigger_internal(rc_trigger_t* self, const char** memaddr, rc_pars
   self->state = RC_TRIGGER_STATE_WAITING;
   self->has_hits = 0;
   self->has_memrefs = 0;
+#ifdef RC_RESET_SKIP
+  self->hits_maybe = 0;
+#endif
+#ifdef RC_COND_SKIP
+  self->purity = 0;
+#endif
 }
 
 int rc_trigger_size(const char* memaddr) {
@@ -161,6 +167,17 @@ static int rc_condset_is_measured_from_hitcount(const rc_condset_t* condset, uin
 static void rc_reset_trigger_hitcounts(rc_trigger_t* self) {
   rc_condset_t* condset;
 
+#ifdef RC_RESET_SKIP
+  /* A hit count only grows in a frame whose evaluation sets has_hits (condset.c),
+   * and that sets hits_maybe. Still 0: every count is already 0, nothing to clear.
+   * (A ResetIf that stays true resets its trigger every frame: on the Wii that walk
+   * over every condition was 21% of a Mario Kart Wii race check.) */
+  if (!self->hits_maybe)
+    return;
+  self->hits_maybe = 0;
+  g_rc_hits_moved = 1;
+#endif
+
   if (self->requirement) {
     rc_reset_condset(self->requirement);
   }
@@ -197,6 +214,10 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
   int ret;
   char is_paused;
   char is_primed;
+#ifdef RC_RESET_SKIP
+  int tally_complete = 0;
+  const uint8_t moved_before = g_rc_hits_moved;
+#endif
 
   (void)unused_L;
 
@@ -221,6 +242,10 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
 
   /* update the memory references */
   rc_update_trigger_memrefs(self, peek, ud);
+  RC_COUNT(g_rc_n_trig);
+#ifdef RC_RESET_SKIP
+  g_rc_tally_n = 0;
+#endif
 
   /* process the trigger */
   memset(&eval_state, 0, sizeof(eval_state));
@@ -268,8 +293,23 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
     int sub = 0;
     char sub_paused = 1;
     char sub_primed = 0;
+#ifdef RC_COND_SKIP
+    /* The core is false and not primed, so the trigger is false and not primed
+     * whatever the alts say. An alt with no pause, reset, hit target, AddHits/SubHits
+     * or measured condition then only matters through sub_paused (it is never
+     * paused): skip evaluating it. Only untargeted tallies differ. */
+    const int core_dead = g_rc_cond_skip && !ret && !is_primed;
+#endif
 
     do {
+#ifdef RC_COND_SKIP
+      if (core_dead && (rc_condset_purity(condset) & RC_CS_PURE_ALT)) {
+        sub_paused = 0;
+        ++g_rc_cs_skipped;
+        condset = condset->next;
+        continue;
+      }
+#endif
       sub |= rc_test_condset(condset, &eval_state);
       sub_paused &= eval_state.is_paused;
       sub_primed |= eval_state.is_primed;
@@ -306,6 +346,15 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
     self->measured_value = measured_value.value.u32;
   }
 
+#ifdef RC_RESET_SKIP
+  /* no counts before this frame: every non-zero count is in the tally list, so a reset
+   * can clear just those (usually a few) instead of walking every condition */
+  if (eval_state.was_reset && !self->hits_maybe && g_rc_tally_n <= RC_TALLY_MAX)
+    tally_complete = 1;
+  if (eval_state.has_hits)
+    self->hits_maybe = 1;
+#endif
+
   /* if any ResetIf condition was true, reset the hit counts */
   if (eval_state.was_reset) {
     /* if the measured value came from a hit count, reset it. do this before calling
@@ -330,6 +379,27 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
       }
     }
 
+#ifdef RC_RESET_SKIP
+    if (tally_complete) {
+      while (g_rc_tally_n)
+        g_rc_tally[--g_rc_tally_n]->current_hits = 0;
+      self->hits_maybe = 0;
+      g_rc_hits_moved = moved_before;   /* all counts 0 before and after: nothing moved */
+#ifdef RC_TALLY_CHECK   /* test builds: is every count really 0? */
+      {
+        extern uint32_t g_rc_tally_ok, g_rc_tally_bad;
+        const rc_condset_t* cs = self->requirement ? self->requirement : self->alternative;
+        for (; cs; cs = (cs == self->requirement) ? self->alternative : cs->next) {
+          const rc_condition_t* c = cs->conditions;
+          for (; c; c = c->next)
+            if (c->current_hits) ++g_rc_tally_bad;
+        }
+        ++g_rc_tally_ok;
+      }
+#endif
+    }
+    else
+#endif
     rc_reset_trigger_hitcounts(self);
 
     /* if there were hit counts to clear, return RESET, but don't change the state */
@@ -380,6 +450,31 @@ int rc_evaluate_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unus
   /* otherwise, just return the current state */
   return self->state;
 }
+
+#ifdef RC_EVAL_COUNTS
+volatile uint32_t g_rc_n_trig, g_rc_n_group, g_rc_n_cond, g_rc_n_lb, g_rc_n_lb_started, g_rc_n_value;
+#endif
+
+#ifdef RC_COND_SKIP
+volatile int g_rc_cond_skip = 1;
+volatile uint32_t g_rc_cs_skipped = 0;
+
+/* A trigger whose groups have no hit target, AddHits/SubHits or measured condition:
+ * rc_test_trigger's result is then a function of memory alone (it forces ACTIVE
+ * first), so a call whose result is unused only changes untargeted tallies. */
+int rc_trigger_is_stateless(rc_trigger_t* self) {
+  if (!self->purity) {
+    const rc_condset_t* cs;
+    int ok = (self->measured_target == 0);
+    if (ok && self->requirement)
+      ok = (rc_condset_purity(self->requirement) & RC_CS_PURE_STATELESS) != 0;
+    for (cs = self->alternative; ok && cs != NULL; cs = cs->next)
+      ok = (rc_condset_purity((rc_condset_t*)cs) & RC_CS_PURE_STATELESS) != 0;
+    self->purity = ok ? 1 : 2;
+  }
+  return self->purity == 1;
+}
+#endif
 
 int rc_test_trigger(rc_trigger_t* self, rc_peek_t peek, void* ud, void* unused_L) {
   /* for backwards compatibilty, rc_test_trigger always assumes the achievement is active */

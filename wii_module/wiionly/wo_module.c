@@ -29,6 +29,7 @@
 #include "bearssl.h"
 #include "ra_https.h"
 #include "wo_core.h"
+#include "wo_peek.h"
 #include "wo_heap.h"
 #include "wo_layout.h"
 #include "wo_map.h"
@@ -71,17 +72,19 @@
 #define VBI_COUNTER     0x00002FF8u
 #define OS_MEM2_END     0x00003120u     /* OS global: end of the game's MEM2 (virtual) */
 
+#ifndef RC_INCREMENTAL_UPD   /* (memref.c defines them then) */
 volatile uint32_t g_rc_u1_cursor;       /* the fork's rc_client always touches these */
 volatile int g_rc_u1_active;
+#endif
 
 /* thread stacks: the top of MLOAD's area (wo_layout.h); the module's own
  * 144 KB is all code and static buffers */
 #define fr_stack ((u8 *)WO_STACKS_BASE)
 #define nt_stack ((u8 *)(WO_STACKS_BASE + WO_FRAME_STACK))
-static u8  f_bounce[2048] ALIGNED32;
+#define f_bounce ((u8 *)(WO_AREA_BASE + WO_BOUNCE_OFF))   /* WO_BOUNCE_SIZE bytes, 32-byte aligned */
 static u8  f_host[0x460] ALIGNED32;
 static u8  f_name[64] ALIGNED32;
-static char f_report[3000];
+static char *const f_report = (char *)(WO_AREA_BASE + WO_REPORT_OFF);   /* WO_REPORT_SIZE bytes */
 static u32 f_report_len;
 
 /* shared state (one writer each) */
@@ -95,7 +98,146 @@ static void push_maybe(void);
  * a slowed-down start (so the 0.5 s reports catch each step), and a module mark */
 #define WO_SLOW_READS 0           /* first N reads take 25 ms each (0 = off) */
 static volatile u32 g_evict_sum, g_fake_awards, r_resumed;
-static volatile u32 g_rd_addr, g_rd_n, g_rd_count, g_rd_done;
+static volatile u32 g_rd_addr, g_rd_n, g_rd_done;
+volatile u32 g_rd_count;            /* (also counted by wo_rc_peek, wo_rc_prefix.h) */
+static u32 g_ev_ticks, g_rd_bytes;   /* frame thread: time in cache refresh, bytes read */
+/* per-check averages (of the last ~64 checks), microseconds unless named */
+static u32 b_total, b_update, b_eval, b_post, b_evict, b_calls, b_lb, b_upd1, b_resolves;
+extern volatile uint32_t g_rc_lb_us, g_rc_de_skipped, g_rc_de_evaled;
+static u32 b_skip, b_evald;
+static u32 m_total = ~0u, m_update = ~0u, m_eval = ~0u, m_lb = ~0u;   /* fastest check since the last report */
+#define MIN_OF(m, v) do { u32 _v = (v); if (_v < (m)) (m) = _v; } while (0)
+static u32 b_trig, b_group, b_cond, b_nlb, b_lbst, b_val;   /* evaluation counts per check (x64) */
+/* how much of the ARM other IOS threads take: every 512 checks the frame thread
+ * (priority 2, below them all) spins 8 ms reading the timer; a gap over 5 us means
+ * something else ran (or an interrupt). Totals over all probes since start. */
+static u32 pp_runs, pp_gap_tk, pp_gaps, pp_max_tk, pp_small, pp_mid, pp_big, pp_count;
+/* ---- sampling profiler ----
+ * The main thread (otherwise idle) wakes every 1 ms on an IOS timer. While a check
+ * runs, the check thread has just been preempted, so IOS holds its registers in its
+ * thread record: find that record once (kernel memory, via MLOAD's kernel call: a
+ * word inside the frame stack, then 8 bytes on, a PC inside our code) and read the
+ * saved PC each tick. The PC fetches the samples over UDP (RAWOP / RAWOR). */
+#define PROF_N   (WO_PROF_SIZE / 4u)
+#define PROF_BUF ((volatile u32 *)(WO_AREA_BASE + WO_PROF_OFF))
+/* areas searched (pages missing from the page table are skipped) */
+static const u32 pf_lo[] = { 0x138F0000u, 0x13850000u, 0x13A70000u, 0x13C40000u, 0xFFFE0000u, 0x13600000u };
+static const u32 pf_hi[] = { 0x139B0000u, 0x138A0000u, 0x13AE0000u, 0x13CC0000u, 0xFFFFF000u, 0x13620000u };
+#define PF_AREAS 6u
+#define PROF_IN_STACK(v) ((v) >= WO_STACKS_BASE && (v) < WO_STACKS_BASE + WO_FRAME_STACK)
+#define PROF_IN_CODE(v)  ((v) >= 0x136DC000u && (v) < 0x13700000u)
+static volatile u32 g_in_check, pf_n, pf_tcb, pf_cands, pf_miss, pf_area, pf_scan, pf_ticks, pf_pages, pf_prio, pf_ok, pf_vt, pf_vchg, pf_vlast;
+
+__attribute__((target("arm"), noinline)) static s32 prof_find_k(void *in, void *out)
+{
+	/* in: one 4 KB page; out: {candidates, pages read}. The page is read only if
+	 * the page table maps it (a fault in kernel mode would stop the Wii) */
+	u32 dacr, a, found = 0, n = 0, base, d, pg = (u32)in & ~0xFFFu;
+	__asm__ volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(dacr));
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(0xFFFFFFFFu));
+	__asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(base));
+	base &= 0xFFFFC000u;
+	d = ((volatile u32 *)base)[pg >> 20];
+	if ((d & 3u) == 1u)
+		d = ((volatile u32 *)(d & 0xFFFFFC00u))[(pg >> 12) & 0xFFu];
+	else if ((d & 3u) != 2u)
+		d = 0;
+	if (!(d & 3u))
+		goto out;
+	((volatile u32 *)out)[1]++;
+	for (a = (u32)in; a < pg + 0x1000u - 8u; a += 4u) {   /* from in to the end of its page */
+		u32 sp = *(volatile u32 *)a, pc = *(volatile u32 *)(a + 8u);
+		if (PROF_IN_STACK(sp) && PROF_IN_CODE(pc)) {
+			found = a;
+			n++;
+			break;
+		}
+	}
+out:
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(dacr));
+	((volatile u32 *)out)[0] += n;
+	return (s32)found;
+}
+
+__attribute__((target("arm"), noinline)) static s32 prof_pc_k(void *in, void *out)
+{
+	u32 dacr, a = (u32)in, sp, pc;
+	(void)out;
+	__asm__ volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(dacr));
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(0xFFFFFFFFu));
+	sp = *(volatile u32 *)a;
+	pc = *(volatile u32 *)(a + 8u);
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(dacr));
+	return PROF_IN_STACK(sp) ? (s32)pc : 0;
+}
+
+static void prof_tick(void)
+{
+	static u32 res[2];
+	u32 pc, k;
+	pf_ticks++;
+	if (!g_in_check || pf_n >= PROF_N)
+		return;
+	if (!pf_tcb) {
+		if (pf_area >= PF_AREAS)
+			pf_area = 0;                   /* nothing live found: search again (the record only
+			                                * matches while the thread sits in our code) */
+		for (k = 0; k < 4u && pf_area < PF_AREAS; k++) {   /* one pass, 4 pages a tick */
+			if (!pf_scan) pf_scan = pf_lo[pf_area];
+			pf_tcb = (u32)Swi_CallFunc(prof_find_k, (void *)pf_scan, (void *)res);
+			pf_cands = res[0]; pf_pages = res[1];
+			pf_scan = pf_tcb ? pf_tcb + 4u : (pf_scan & ~0xFFFu) + 0x1000u;   /* (resume after a candidate) */
+			if (pf_scan >= pf_hi[pf_area]) { pf_area++; pf_scan = 0; }
+			if (pf_tcb) { pf_ok = pf_vt = pf_vchg = 0; break; }
+		}
+		return;
+	}
+	pc = (u32)Swi_CallFunc(prof_pc_k, (void *)pf_tcb, 0);
+	{
+		/* the check thread never runs the profiler's kernel call: a record showing
+		 * it is a scratch copy (it held our own registers at some point) */
+		const u32 sw = (u32)Swi_CallFunc & ~1u;
+		if (pc - sw + 0x400u < 0x800u) {   /* (MLOAD's and IOS's call stubs around it) */
+			if (!pf_ok) pf_tcb = 0;        /* while checking a candidate: reject it */
+			else pf_miss++;                /* (the check thread's own rare system calls) */
+			return;
+		}
+	}
+	if (!pf_ok) {
+		/* a stale copy never changes: the live record moves on most ticks */
+		if (pc != pf_vlast) pf_vchg++;
+		pf_vlast = pc;
+		if (++pf_vt >= 64u) {
+			if (pf_vchg >= 32u) pf_ok = 1;
+			else pf_tcb = 0;               /* keep searching */
+		}
+		return;
+	}
+	if (pc) PROF_BUF[pf_n++] = pc;
+	else pf_miss++;
+}
+
+static void preempt_probe(void)
+{
+	u32 start = vi_read_hw_timer(), last = start, now;
+	while ((now = vi_read_hw_timer()) - start < 8u * 1898u) {
+		u32 d = now - last;
+		if (d > 10u) {                 /* > ~5 us */
+			pp_gaps++;
+			pp_gap_tk += d;
+			if (d > pp_max_tk) pp_max_tk = d;
+			if (d < 95u) pp_small++;            /* < 50 us */
+			else if (d < 950u) pp_mid++;        /* < 500 us */
+			else pp_big++;
+		}
+		last = now;
+	}
+	pp_runs++;
+}
+extern volatile uint32_t g_rc_n_trig, g_rc_n_group, g_rc_n_cond, g_rc_n_lb, g_rc_n_lb_started, g_rc_n_value;
+extern volatile uint32_t g_rc_upd1_us;
+extern unsigned long g_rc_upd_resolves;
+extern volatile uint32_t g_rc_update_us, g_rc_eval_us, g_rc_post_us;
 static const char *volatile g_mod_mark = "-";
 static const char *volatile g_net_mark = "-";
 static volatile u32 g_area_nonzero;
@@ -104,11 +246,21 @@ static volatile u32 g_frame_src;        /* 1 = hook counter, 2 = timer */
 static volatile u32 g_hook_frames, g_timer_frames;
 static volatile u32 g_hook_skipped;      /* retraces that passed while a check ran */
 static volatile u32 g_cheats;            /* cheat_scan.h result; CHEATS_FOUND sticks */
-static volatile u32 g_mem2_hi = 0x13400000u;
+volatile u32 g_mem2_hi = 0x13400000u;   /* (also read by wo_rc_peek, wo_rc_prefix.h) */
 static volatile u32 g_sync_calls;
 static const char *g_hash;
 
 /* net thread results */
+static s32 r_rcvbuf_ret;
+static u32 r_wait_tk, r_proc_tk, r_wait_ms, r_proc_ms, r_gzip;   /* last request: ms waiting for data, ms processing it */
+static int timed_sink(void *ctx, const char *d, size_t n)
+{
+	u32 t = vi_read_hw_timer();
+	int r = wo_net_sink(ctx, d, n);
+	r_proc_tk += vi_read_hw_timer() - t;
+	return r;
+}
+static u32 r_fails[3][5];
 static u32 r_ra_ip, r_dns_ms, r_req_n, r_req_ms_last, r_req_ms_max, r_tls_fail, r_last_br, r_last_ret, r_last_stage;
 static s32 r_dns_err;
 
@@ -180,22 +332,6 @@ static uint32_t RC_CCONV read_memory(uint32_t addr, uint8_t *buf, uint32_t n, rc
 	g_rd_n = n;
 	g_rd_count++;
 	if (g_rd_count <= WO_SLOW_READS) fr_sleep(25);
-#if WO_SYNC_READS == 4
-	{
-		/* a new batch (frame) if 4 ms passed since the last read: refresh the cache */
-		static u32 last_ms;
-		u32 now = fr_clock_ms();
-		if (now - last_ms >= 4u) {
-			const volatile u32 *e = (const volatile u32 *)(WO_AREA_BASE + WO_TLS_SIZE);
-			u32 k, sum = 0;
-			for (k = 0; k < WO_EVICT_BYTES / 4u; k += 8u)    /* one word per 32-byte line */
-				sum += e[k];
-			g_evict_sum += sum;
-			g_sync_calls++;
-		}
-		last_ms = now;
-	}
-#endif
 	if (WO_NO_GAME_READS || end < addr ||
 	    !(end < 0x01800000u || (addr >= 0x10000000u && end < g_mem2_hi))) {
 		/* outside the game's RAM: zeros (never dereference a wild address) */
@@ -217,7 +353,76 @@ static uint32_t RC_CCONV read_memory(uint32_t addr, uint8_t *buf, uint32_t n, rc
 	for (i = 0; i < n; i++)
 		buf[i] = *(volatile u8 *)(addr + i);
 	g_rd_done = g_rd_count;
+	g_rd_bytes += n;
 	return n;
+}
+
+/* rcheevos' memory peek, reading game memory directly (IOS maps it 1:1): one
+ * load per value instead of the read_memory callback's byte copy. Same rules as
+ * read_memory: outside MEM1 / MEM2 reads as 0 (never a wild dereference). */
+static uint32_t fast_peek(uint32_t addr, uint32_t n, void *ud)
+{
+	u32 end = addr + n - 1;
+	(void)ud;
+	g_rd_count++;
+	if (end < addr || !(end < 0x01800000u || (addr >= 0x10000000u && end < g_mem2_hi)))
+		return 0;
+	return wo_peek_be(addr, n);
+}
+
+/* one check, with the time split up for the report (ticks: 1898 per ms) */
+#define TK_US(t) ((((t) >> 4) * 34529u) >> 12)   /* (no overflow below ~2 s) */
+#define AVG(a, v) ((a) += (v) - ((a) >> 6))   /* kept x64, so small values still count */
+static void timed_frame(void)
+{
+	u32 f0 = wo_core_status()->frames, t0 = vi_read_hw_timer();
+	u32 sk = g_rc_de_skipped, el = g_rc_de_evaled, ev = g_ev_ticks, c = g_rd_count, rs = (u32)g_rc_upd_resolves;
+	u32 n0 = (g_in_check = 1, g_rc_n_trig), n1 = g_rc_n_group, n2 = g_rc_n_cond, n3 = g_rc_n_lb, n4 = g_rc_n_lb_started, n5 = g_rc_n_value;
+#if WO_SYNC_READS == 4
+	{
+		/* refresh the cache once per check (the game's CPU writes memory the ARM's
+		 * cache may hold): read 32 KB of our own memory, one word per 32-byte line */
+		const volatile u32 *e = (const volatile u32 *)(WO_AREA_BASE + WO_TLS_SIZE);
+		u32 k, sum = 0;
+		for (k = 0; k < WO_EVICT_BYTES / 4u; k += 8u)
+			sum += e[k];
+		g_evict_sum += sum;
+		g_sync_calls++;
+		g_ev_ticks += vi_read_hw_timer() - t0;
+	}
+#endif
+	wo_core_frame();
+	if (wo_core_status()->frames == f0) {
+		g_in_check = 0;                        /* (or the profiler scans through the download) */
+		return;                                /* rcheevos didn't run (loading...) */
+	}
+	{
+		u32 tot = TK_US(vi_read_hw_timer() - t0);
+		AVG(b_total, tot);
+		MIN_OF(m_total, tot);
+		MIN_OF(m_update, g_rc_update_us);
+		MIN_OF(m_eval, g_rc_eval_us);
+		MIN_OF(m_lb, g_rc_lb_us);
+		g_in_check = 0;
+	}
+	AVG(b_update, g_rc_update_us);
+	AVG(b_upd1, g_rc_upd1_us);
+	AVG(b_resolves, (u32)g_rc_upd_resolves - rs);
+	AVG(b_eval, g_rc_eval_us);
+	AVG(b_post, g_rc_post_us);
+	AVG(b_evict, TK_US(g_ev_ticks - ev));
+	AVG(b_calls, g_rd_count - c);
+	AVG(b_lb, g_rc_lb_us);
+	AVG(b_skip, g_rc_de_skipped - sk);
+	AVG(b_evald, g_rc_de_evaled - el);
+	AVG(b_trig, g_rc_n_trig - n0);
+	AVG(b_group, g_rc_n_group - n1);
+	AVG(b_cond, g_rc_n_cond - n2);
+	AVG(b_nlb, g_rc_n_lb - n3);
+	AVG(b_lbst, g_rc_n_lb_started - n4);
+	AVG(b_val, g_rc_n_value - n5);
+	if ((++pp_count & 511u) == 0)
+		preempt_probe();
 }
 
 /* ---- LED (frame thread, never blocks) ---- */
@@ -396,11 +601,14 @@ static u32 frame_thread(void *arg)
 		for (;;) fr_sleep(60000);
 	}
 	mem2_refresh();
-	wo_heap_init((void *)(WO_AREA_BASE + WO_TLS_SIZE + WO_RESP_SIZE), WO_HEAP_SIZE);
+	wo_heap_init((void *)(WO_AREA_BASE + WO_HEAP_OFF), WO_HEAP_SIZE);
+	ra_https_set_gzip_window((unsigned char *)(WO_AREA_BASE + WO_GZWIN_OFF));   /* compressed replies */
 	g_step = "mapping spare IOS memory";
 	wo_map_add_to_heap(&g_mapped);             /* (tests D/E: the gaps no module claims) */
 	wo_core_init(read_memory, (char *)(WO_AREA_BASE + WO_TLS_SIZE), WO_RESP_SIZE, fr_clock_ms);
 	wo_core_set_unlock_hook(on_unlock);
+	if (!WO_NO_GAME_READS)
+		wo_core_set_peek(fast_peek);
 	g_core_ready = 1;
 	g_step = "waiting for Wi-Fi";
 	while (!g_net_up)
@@ -432,7 +640,7 @@ static u32 frame_thread(void *arg)
 			last_change = now;
 			g_frame_src = 1;
 			g_hook_frames++;
-			wo_core_frame();
+			timed_frame();
 		} else if (now - last_change > 1000u && (s32)(now - next_tick) >= 0) {
 			/* no hook counter: 60 Hz from the timer */
 			g_frame_src = 2;
@@ -443,7 +651,7 @@ static u32 frame_thread(void *arg)
 			next_tick += 16u + (g_timer_frames % 3u ? 1u : 0u);
 			if ((s32)(now - next_tick) > 100)
 				next_tick = now;
-			wo_core_frame();
+			timed_frame();
 		}
 		st = wo_core_status();
 		if (st->game_id && g_mod_mark[0] == '-')
@@ -502,6 +710,9 @@ static s32 tcp_connect(u32 ip, u16 port)
 {
 	s32 s = so_socket(SOCK_STREAM), r;
 	if (s < 0) return s;
+	/* a big receive buffer lets the network keep delivering while the ARM is busy
+	 * processing what already arrived (set before connecting, for the TCP window) */
+	r_rcvbuf_ret = so_setsockopt(s, SOL_SOCKET, 0x1002 /* SO_RCVBUF */, 65536);
 	memset(n_params, 0, 36);
 	n_params[0] = (u32)s;
 	n_params[1] = 1;
@@ -517,9 +728,13 @@ static int io_read(void *ctx, unsigned char *buf, size_t len)
 	n_poll[0].socket = s;
 	n_poll[0].events = POLL_IN;
 	n_poll[0].revents = 0;
-	r = so_poll_on(n_top, n_params, n_poll, 1, 15000);
+	{
+		u32 t = vi_read_hw_timer();
+		r = so_poll_on(n_top, n_params, n_poll, 1, 30000);   /* (Wi-Fi stalls can last many seconds) */
+		r_wait_tk += vi_read_hw_timer() - t;
+	}
 	if (r <= 0) return -1;
-	if (len > sizeof f_bounce) len = sizeof f_bounce;
+	if (len > WO_BOUNCE_SIZE) len = WO_BOUNCE_SIZE;
 	r = so_recv_on(n_top, n_params, s, f_bounce, len, NULL);
 	if (r <= 0) return -1;
 	memcpy(buf, f_bounce, (u32)r);
@@ -607,8 +822,12 @@ static void perform(const wo_net_req *q)
 	}
 	io.read = io_read; io.write = io_write; io.ctx = &s;
 	g_net_mark = "https request";
+	r_wait_tk = r_proc_tk = 0;
 	r = ra_https_post((void *)WO_AREA_BASE, &io, host, path, wo_core_user_agent(), q->content_type, q->post,
-	                  seed, sizeof seed, days, secs, wo_net_sink, 0, &res);
+	                  seed, sizeof seed, days, secs, timed_sink, 0, &res);
+	r_gzip = res.gzip;
+	r_wait_ms = r_wait_tk / 1898u;
+	r_proc_ms = r_proc_tk / 1898u;
 	g_net_mark = "closing";
 	so_close_on(n_top, n_params, s);
 	g_net_mark = "request done";
@@ -620,14 +839,19 @@ static void perform(const wo_net_req *q)
 	r_req_ms_last = ms;
 	if (ms > r_req_ms_max) r_req_ms_max = ms;
 	r_last_ret = (u32)r; r_last_br = (u32)res.br_err; r_last_stage = res.stage;
-	if (r) r_tls_fail++;
+	if (r) {
+		/* the last 3 failures: ret, stage, bearssl error, body bytes, ms */
+		u32 *f = r_fails[r_tls_fail % 3u];
+		f[0] = (u32)r; f[1] = res.stage; f[2] = (u32)res.br_err; f[3] = res.body_bytes; f[4] = ms;
+		r_tls_fail++;
+	}
 	wo_net_finish(r == 0 ? res.status : -1);
 }
 
 /* ---- report ---- */
 static u32 put(u32 o, const char *s)
 {
-	while (s && *s && o + 1 < sizeof f_report) f_report[o++] = *s++;
+	while (s && *s && o + 1 < WO_REPORT_SIZE) f_report[o++] = *s++;
 	f_report[o] = 0;
 	return o;
 }
@@ -637,7 +861,7 @@ static u32 put_u(u32 o, u32 v)
 	char t[12];
 	int n = 0;
 	do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-	while (n && o + 1 < sizeof f_report) f_report[o++] = t[--n];
+	while (n && o + 1 < WO_REPORT_SIZE) f_report[o++] = t[--n];
 	f_report[o] = 0;
 	return o;
 }
@@ -708,9 +932,6 @@ static void build_report(void)
 		o = put(o, "\nrcheevos: "); o = put(o, st->step);
 		o = put(o, "\ndoing: "); o = put(o, st->mark ? st->mark : "-");
 		o = put(o, " | module: "); o = put(o, g_mod_mark);
-		o = put(o, "\nreads: "); o = put_u(o, g_rd_count); o = put(o, " done "); o = put_u(o, g_rd_done);
-		o = put(o, " last addr 0x"); o = put_x(o, g_rd_addr); o = put(o, " size "); o = put_u(o, g_rd_n);
-		o = put(o, "\nframe_thread: loops "); o = put_u(o, g_fr_loops); o = put(o, " sleep_fail "); o = put_u(o, g_fr_sleep_fail);
 		o = put(o, " | net: "); o = put(o, g_net_mark);
 		o = put(o, "\ntitle: "); o = put(o, st->title);
 		o = put(o, " (RA game "); o = put_u(o, st->game_id); o = put(o, ")");
@@ -725,12 +946,35 @@ static void build_report(void)
 		o = put(o, " skipped "); o = put_u(o, g_hook_skipped);
 		o = put(o, g_cheats == CHEATS_FOUND ? " CHEATS (hardcore off)" : g_cheats == CHEATS_FRAME_CODE_ONLY ? " codes: frame counter only" : " codes: none");
 		o = put(o, ") cost_us avg "); o = put_u(o, st->frame_us_avg); o = put(o, " max "); o = put_u(o, st->frame_us_max);
-		o = put(o, " cache_syncs "); o = put_u(o, g_sync_calls);
-		o = put(o, " mode "); o = put_u(o, WO_SYNC_READS);
 		o = put(o, WO_NO_GAME_READS ? " NO-GAME-READS unlocks_kept_local " : "");
 		if (WO_NO_GAME_READS) o = put_u(o, g_fake_awards);
-		o = put(o, " prio "); o = put_u(o, FRAME_PRIORITY);
-		o = put(o, " mem2_hi "); o = put_u(o, g_mem2_hi >> 16);
+		o = put(o, "\ncheck_us_fastest: total "); o = put_u(o, m_total); o = put(o, " update "); o = put_u(o, m_update);
+		o = put(o, " logic "); o = put_u(o, m_eval); o = put(o, " leaderboards "); o = put_u(o, m_lb);
+		m_total = m_update = m_eval = m_lb = ~0u;
+		o = put(o, "\ncheck_us: total "); o = put_u(o, b_total >> 6);
+		o = put(o, " = cache refresh "); o = put_u(o, b_evict >> 6);
+		o = put(o, " + update "); o = put_u(o, b_update >> 6);
+		o = put(o, " (values "); o = put_u(o, b_upd1 >> 6);
+		o = put(o, ", chains "); o = put_u(o, (b_update - b_upd1) >> 6);
+		o = put(o, " for "); o = put_u(o, b_resolves >> 6);
+		o = put(o, " resolved; "); o = put_u(o, b_calls >> 6);
+		o = put(o, " reads) + logic "); o = put_u(o, b_eval >> 6);
+		o = put(o, " (leaderboards "); o = put_u(o, b_lb >> 6); o = put(o, "; achievements evaluated ");
+		o = put_u(o, b_evald >> 6); o = put(o, " skipped "); o = put_u(o, b_skip >> 6); o = put(o, ")"); o = put(o, " + after "); o = put_u(o, b_post >> 6);
+		o = put(o, "\nlogic_counts: triggers "); o = put_u(o, b_trig >> 6); o = put(o, " groups "); o = put_u(o, b_group >> 6);
+		o = put(o, " conditions "); o = put_u(o, b_cond >> 6); o = put(o, " | leaderboards "); o = put_u(o, b_nlb >> 6);
+		o = put(o, " attempts "); o = put_u(o, b_lbst >> 6); o = put(o, " values "); o = put_u(o, b_val >> 6);
+		if (pp_runs) {
+			o = put(o, "\nother_threads: per 8 ms took "); o = put_u(o, pp_gap_tk / pp_runs * 1000u / 1898u);
+			o = put(o, " us in "); o = put_u(o, pp_gaps / pp_runs); o = put(o, " gaps (under 50 us "); o = put_u(o, pp_small);
+			o = put(o, ", 50-500 us "); o = put_u(o, pp_mid); o = put(o, ", longer "); o = put_u(o, pp_big);
+			o = put(o, "; longest "); o = put_u(o, pp_max_tk * 1000u / 1898u); o = put(o, " us; probes "); o = put_u(o, pp_runs); o = put(o, ")");
+		}
+		o = put(o, "\nprofiler: record "); o = put_x(o, pf_tcb); o = put(o, " candidates "); o = put_u(o, pf_cands);
+		o = put(o, " samples "); o = put_u(o, pf_n); o = put(o, " misses "); o = put_u(o, pf_miss);
+		o = put(o, " ticks "); o = put_u(o, pf_ticks); o = put(o, " area "); o = put_u(o, pf_area);
+		o = put(o, " at "); o = put_x(o, pf_scan); o = put(o, " pages "); o = put_u(o, pf_pages);
+		o = put(o, " main_prio "); o = put_u(o, pf_prio);
 		o = put(o, "\nrequests: ok "); o = put_u(o, st->req_ok); o = put(o, " failed "); o = put_u(o, st->req_fail);
 		o = put(o, " last "); o = put(o, st->last_api); o = put(o, " http "); o = put_s(o, st->last_status);
 		o = put(o, " body "); o = put_u(o, st->last_body_in); o = put(o, " kept "); o = put_u(o, st->last_body_kept);
@@ -739,8 +983,19 @@ static void build_report(void)
 		o = put(o, "\nhttps: n "); o = put_u(o, r_req_n); o = put(o, " fail "); o = put_u(o, r_tls_fail);
 		o = put(o, " last_ms "); o = put_u(o, r_req_ms_last); o = put(o, " max_ms "); o = put_u(o, r_req_ms_max);
 		o = put(o, " resumed "); o = put_u(o, r_resumed);
+		o = put(o, " (last: gzip "); o = put_u(o, r_gzip); o = put(o, ", waiting for data "); o = put_u(o, r_wait_ms); o = put(o, " ms, processing ");
+		o = put_u(o, r_proc_ms); o = put(o, " ms; rcvbuf "); o = put_s(o, r_rcvbuf_ret); o = put(o, ")");
 		o = put(o, " ret "); o = put_s(o, (s32)r_last_ret); o = put(o, " stage "); o = put_u(o, r_last_stage);
 		o = put(o, " bearssl_err "); o = put_s(o, (s32)r_last_br);
+		{
+			u32 k;
+			for (k = 0; k < 3u && k < r_tls_fail; k++) {
+				const u32 *f = r_fails[(r_tls_fail - 1u - k) % 3u];
+				o = put(o, k ? " | " : "\nrecent_fails: ret "); if (k) o = put(o, "ret ");
+				o = put_s(o, (s32)f[0]); o = put(o, " stage "); o = put_u(o, f[1]); o = put(o, " err "); o = put_u(o, f[2]);
+				o = put(o, " body "); o = put_u(o, f[3]); o = put(o, " ms "); o = put_u(o, f[4]);
+			}
+		}
 		o = put(o, "\nsign_in_tries "); o = put_u(o, st->login_tries); o = put(o, " load_tries "); o = put_u(o, st->load_tries);
 		if (st->last_error[0]) { o = put(o, "\nlast_error: "); o = put(o, st->last_error); }
 		for (i = st->log_count > 4 ? st->log_count - 4 : 0; i < st->log_count; i++) {
@@ -804,6 +1059,16 @@ static void serve(u32 ms)
 			memcpy(f_peer, from, 8);
 			f_have_peer = 1;
 			send_report(from);
+		} else if (r >= 9 && !memcmp(n_io, "RAWOP", 5)) {
+			/* profiler samples from index i: "RAPF", count, i, record address, up to 256 PCs */
+			u32 i = n_io[5] | (n_io[6] << 8) | (n_io[7] << 16) | ((u32)n_io[8] << 24), k;
+			u32 *o = (u32 *)f_bounce;
+			memcpy(f_bounce, "RAPF", 4);
+			o[1] = pf_n; o[2] = i; o[3] = pf_tcb;
+			for (k = 0; k < 256u && i + k < pf_n; k++) o[4 + k] = PROF_BUF[i + k];
+			(void)so_send_on(n_top, n_params, f_udp, f_bounce, 16u + 4u * k, from);
+		} else if (r >= 5 && !memcmp(n_io, "RAWOR", 5)) {
+			pf_n = 0;                          /* start a new sample run */
 		}
 	}
 }
@@ -903,12 +1168,17 @@ int main(void)
 			main_sleep(2000);
 		}
 	}
-	/* nothing more for main: block for good on a queue nobody sends to */
+	/* nothing more for main but the profiler's 1 ms tick */
+	pf_prio = (u32)os_thread_get_priority(0);
 	q = os_message_queue_create(forever_buf, 1);
+	if (q >= 0)
+		os_create_timer(1000, 1000, q, 0x50F);
 	for (;;) {
 		u32 msg;
 		if (q < 0 || os_message_queue_receive(q, &msg, 0) < 0)
 			main_sleep(60000);
+		else
+			prof_tick();
 	}
 	return 0;
 }

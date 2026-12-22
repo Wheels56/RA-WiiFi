@@ -20,8 +20,8 @@ for sub in ("src", os.path.join("src", "rapi"), os.path.join("src", "rcheevos"))
 skip = ("rc_game_arena.c", "rc_libretro.c", "rc_client_raintegration.c", "rc_client_external.c", "rc_api_editor.c")
 rc = [s for s in rc if os.path.basename(s) not in skip] + [os.path.join(RC, "src", "rhash", "md5.c"), os.path.join(NATIVE, "rc_game_arena_pc.c")]
 bear = glob.glob(os.path.join(B, "src", "**", "*.c"), recursive=True)
-mine = [os.path.join(HERE, f) for f in ("wo_core.c", "wo_preparse.c", "wo_heap.c", "ra_https.c", "pc_wo_test.c")] + [os.path.join(HERE, "..", "feas", "json_slim.c")]
-defs = os.environ.get("WO_EXTRA_DEFS", "").split() + ["/DRC_NO_THREADS", "/DRC_COMPACT_OPERAND", "/DRC_JSON_INPLACE", "/DRC_DROP_INDIRECT_CONDITIONS", "/DRC_CLIENT_PREPARSED_TRIGGERS", "/DRC_CLIENT_RICH_PRESENCE_GATE", "/DRC_DISABLE_LUA", "/DWO_POISON", "/D_CRT_SECURE_NO_WARNINGS",
+mine = [os.path.join(HERE, f) for f in ("wo_core.c", "wo_preparse.c", "wo_heap.c", "ra_https.c", "wo_inflate.c", "pc_wo_test.c")] + [os.path.join(HERE, "..", "feas", "json_slim.c")]
+defs = os.environ.get("WO_EXTRA_DEFS", "").split() + ["/DRC_NO_THREADS", "/DRC_COMPACT_OPERAND", "/DRC_JSON_INPLACE", "/DRC_DROP_INDIRECT_CONDITIONS", "/DRC_CLIENT_PREPARSED_TRIGGERS", "/DRC_CLIENT_RICH_PRESENCE_GATE", "/DRC_API_SLIM_FIELDS", "/DRC_INCREMENTAL_UPD", "/DRC_SHORT_CIRCUIT", "/DRC_DIRTY_EVAL", "/DRC_FAST_INDIRECT", "/DRC_COND_SKIP", "/DRC_RESET_SKIP", "/DRC_ALIGN_CONDITIONS", "/DRC_FIXPOINT_SKIP", "/DRC_FAST_FLOAT", "/DRC_NO_RESOLVE_PROFILE", "/DRC_DISABLE_LUA", "/DWO_POISON", "/D_CRT_SECURE_NO_WARNINGS",
         "/DBR_AES_X86NI=0", "/DBR_SSE2=0", "/DBR_RDRAND=0", "/DBR_POWER8=0", "/DBR_amd64=0", "/DBR_i386=0"]
 inc = ["/I" + p for p in (HERE, os.path.join(HERE, "..", "feas"), os.path.join(B, "inc"), os.path.join(B, "src"),
                           os.path.join(RC, "include"), os.path.join(RC, "src"), RC, os.path.join(NATIVE, "pc_compat"))]

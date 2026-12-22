@@ -15,8 +15,10 @@
 #include "wo_layout.h"
 #include "ra_https.h"
 
+#ifndef RC_INCREMENTAL_UPD   /* (memref.c defines them then) */
 volatile uint32_t g_rc_u1_cursor;
 volatile int g_rc_u1_active;
+#endif
 
 static unsigned char g_area[WO_AREA_SIZE];
 static uint32_t g_unlocks;
@@ -133,12 +135,14 @@ int main(int argc, char **argv)
 	void *tls = g_area;
 	DWORD t_end, next_show;
 	wo_net_req q;
+	setvbuf(stdout, NULL, _IONBF, 0);
 	if (!user || !token || !hash) { puts("set WO_USER, WO_TOKEN, WO_HASH"); return 2; }
 	if (ra_https_ctx_size() > WO_TLS_SIZE) { printf("TLS state %u > %u\n", ra_https_ctx_size(), WO_TLS_SIZE); return 2; }
 	printf("TLS state %u bytes, response buffer %u, heap %u\n", ra_https_ctx_size(), WO_RESP_SIZE, WO_HEAP_SIZE);
 	WSAStartup(MAKEWORD(2, 2), &w);
 	timeBeginPeriod(1);
-	wo_heap_init(g_area + WO_TLS_SIZE + WO_RESP_SIZE, WO_HEAP_SIZE);
+	wo_heap_init(g_area + WO_HEAP_OFF, WO_HEAP_SIZE);
+	if (!getenv("WO_NOGZ")) ra_https_set_gzip_window(g_area + WO_GZWIN_OFF);
 	wo_core_init(read_mem, (char *)g_area + WO_TLS_SIZE, WO_RESP_SIZE, clock_ms);
 	wo_core_set_unlock_hook(on_unlock);
 	printf("User-Agent: %s\n", wo_core_user_agent());

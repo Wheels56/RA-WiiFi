@@ -3,6 +3,7 @@
 #ifdef RC_CLIENT_PREPARSED_TRIGGERS
 /* provided by the app: the trigger it parsed for token "<n>", or NULL */
 rc_trigger_t* rc_client_preparsed_trigger(const char* token);
+rc_lboard_t* rc_client_preparsed_lboard(const char* token, uint32_t* value_djb2);
 #endif
 
 #include "rc_api_info.h"
@@ -36,6 +37,7 @@ volatile uint32_t g_rc_eval_us = 0;
  * save for the rollback, and the post-eval tail (event raise + rc_client_idle). */
 volatile uint32_t g_rc_save_us = 0;
 volatile uint32_t g_rc_post_us = 0;
+volatile uint32_t g_rc_lb_us = 0;    /* leaderboards, part of g_rc_eval_us */
 /* v0.33 upd phase split: upd1 = leaf memref peeks (static addresses, INDEPENDENT ->
  * the parallelization target); upd2 = modified_memref pointer-chain resolves (have
  * dependencies + already incr-skipped). Confirms which phase to parallelize. */
@@ -2288,6 +2290,10 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
       + (sizeof(rc_value_t) + sizeof(rc_condset_t)) /* value */
       + sizeof(rc_condition_t) * 4 * 4 /* assume average of 4 conditions in each start/submit/cancel/value */
       + sizeof(rc_client_leaderboard_info_t);
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+  if (leaderboard_definitions->definition && leaderboard_definitions->definition[0] == '#')
+    size = 24 + 48 + sizeof(rc_client_leaderboard_info_t);   /* logic already parsed */
+#endif
   rc_buffer_reserve(&load_state->game->buffer, size * num_leaderboards);
 
   /* allocate the achievement array */
@@ -2310,6 +2316,20 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
 
     memaddr = read->definition;
     rc_runtime_checksum(memaddr, leaderboard->md5);
+
+#ifdef RC_CLIENT_PREPARSED_TRIGGERS
+    /* "#<n>": the app parsed this leaderboard while the game data downloaded */
+    if (memaddr && memaddr[0] == '#') {
+      leaderboard->lboard = rc_client_preparsed_lboard(memaddr + 1, &leaderboard->value_djb2);
+      if (!leaderboard->lboard) {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "No preparsed logic for leaderboard %u", read->id);
+        leaderboard->public_.state = RC_CLIENT_LEADERBOARD_STATE_DISABLED;
+      }
+      ++leaderboard;
+      ++read;
+      continue;
+    }
+#endif
 
     ptr = strstr(memaddr, "VAL:");
     if (ptr != NULL) {
@@ -5987,6 +6007,7 @@ typedef struct {
  * =========================================================================== */
 volatile int g_rc_dirty_eval_enabled = 1;       /* re-enabled: bisect EXONERATED dirty-eval (froze with it OFF too); freeze was PSRAM 120MHz under the convergence storm */
 volatile uint32_t g_rc_de_skipped = 0;
+volatile int g_rc_de_force = 0;   /* set for the first frame after turning dirty eval back on: full evals (eval_next unknown) */
 volatile uint32_t g_rc_de_evaled = 0;
 #ifdef RC_CLEAN_REPLAY
 /* warm+clean triggers handled via cached-truth replay (subset of g_rc_de_evaled) */
@@ -6023,8 +6044,22 @@ static void rc_de_collect_operand(const rc_operand_t* op, rc_memref_value_t** ar
   /* a modified_memref (AddAddress/AddSource pointer chain) exposes its OWN resolved
    * value here, whose .changed is set in rc_client_update_memref_values — one entry
    * covers the whole chain. */
-  if (rc_operand_is_memref(op))
+  if (rc_operand_is_memref(op)) {
     rc_de_add(arr, n, &op->value.memref->value);
+  }
+  else if (op->type == RC_OPERAND_RECALL) {
+    /* {recall} reads the remembered memref's value (this used to be missed) */
+    if (op->value.memref && rc_operand_type_is_memref(op->memref_access_type))
+      rc_de_add(arr, n, &op->value.memref->value);
+    else if (!rc_operand_type_is_memref(op->memref_access_type) &&
+             (op->memref_access_type == RC_OPERAND_CONST || op->memref_access_type == RC_OPERAND_FP))
+      ;                      /* a remembered constant */
+    else
+      *n = RC_DE_MAX_DEPS;   /* can't be followed: never skip */
+  }
+  else if (op->type == RC_OPERAND_FUNC) {
+    *n = RC_DE_MAX_DEPS;
+  }
 }
 
 static void rc_de_collect_condset(const rc_condset_t* cs, rc_memref_value_t** arr, uint16_t* n) {
@@ -6109,6 +6144,44 @@ static void rc_de_build_game(rc_client_game_info_t* game) {
   game->dirty_eval_built = 1;
 }
 
+/* While something is changing every frame (a race: ~200 of 205 achievements), looking
+ * for a changed dependency costs time and never allows a skip. After RC_DE_RUN evaluated
+ * frames in a row, evaluate without looking for the next 24-31 frames (always correct:
+ * a skip is only ever an optimization), then look again.
+ * run: 0..RC_DE_RUN-1 = evaluated frames in a row; above = frames left to hold. */
+#define RC_DE_RUN 16u
+/* Fixpoint skip (RC_FIXPOINT_SKIP). An evaluation is a function of its state (the hit
+ * counts that matter, trigger state, measured value) and the memory it reads. If one ran
+ * on settled memory (nothing it reads changed that frame, so Delta = value) and left that
+ * state as it was, then while the memory stays unchanged every further evaluation gives
+ * the same result and changes nothing: skip it. This needs no rule about which triggers
+ * have hit targets: a count still growing (or AddHits) keeps the trigger evaluated. */
+static int rc_de_scan_hold(uint8_t* run) {
+#ifdef RC_DE_NO_HOLD   /* (reference builds) */
+  return 0;
+#endif
+  if (*run < RC_DE_RUN)
+    return 0;
+  if (--*run < RC_DE_RUN)
+    *run = RC_DE_RUN - 2u;   /* two looks: the first can only find that this frame was clean */
+#ifdef RC_TALLY_CHECK
+  { extern uint32_t g_rc_holds; ++g_rc_holds; }
+#endif
+  return 1;
+}
+static void rc_de_scan_result(uint8_t* run, int evaluated, const void* who) {
+  if (!evaluated) {
+    if (*run)
+      *run = 0;
+  }
+  else if (*run < RC_DE_RUN - 1u) {
+    ++*run;
+  }
+  else {
+    *run = (uint8_t)(RC_DE_RUN - 1u + 24u + (((uintptr_t)who >> 5) & 7u));   /* spread the re-checks */
+  }
+}
+
 /* 1 = skip this frame (guaranteed no-op), 0 = must evaluate. ASSERT: ACTIVE. */
 static int rc_de_should_skip(rc_client_achievement_info_t* ach) {
   const rc_trigger_t* trig = ach->trigger;
@@ -6117,6 +6190,14 @@ static int rc_de_should_skip(rc_client_achievement_info_t* ach) {
 
   if (!ach->dep_memrefs)
     return 0;
+  if (g_rc_de_force) {
+    ach->eval_next = 1;
+    return 0;
+  }
+  if (rc_de_scan_hold(&ach->scan_run)) {
+    ach->eval_next = 1;
+    return 0;
+  }
 
   for (i = 0; i < ach->dep_count; ++i) {
     if (ach->dep_memrefs[i]->changed) {
@@ -6130,6 +6211,7 @@ static int rc_de_should_skip(rc_client_achievement_info_t* ach) {
   if (dep_changed_now || ach->eval_next ||
       trig->state == RC_TRIGGER_STATE_WAITING) {
     ach->eval_next = dep_changed_now;   /* settle Delta next frame */
+    rc_de_scan_result(&ach->scan_run, 1, ach);
     return 0;
   }
 
@@ -6141,11 +6223,15 @@ static int rc_de_should_skip(rc_client_achievement_info_t* ach) {
    * replay with cached truth (behavior-identical, skips the scattered operand reads) */
   if (trig->has_hits)
     return 2;
-#else
+#elif !defined(RC_FIXPOINT_SKIP)
   if (trig->has_hits)
     return 0;   /* replay not compiled in -> full eval, as before */
 #endif
 
+  rc_de_scan_result(&ach->scan_run, 0, ach);
+#ifdef RC_TALLY_CHECK
+  { extern uint32_t g_rc_skips; ++g_rc_skips; }
+#endif
   /* COLD + CLEAN: evaluating is a guaranteed no-op -> skip entirely */
   return 1;
 }
@@ -6212,7 +6298,18 @@ static void rc_de_build_lboard(rc_client_game_info_t* game, rc_client_leaderboar
   for (cs = l->value.conditions; cs != NULL; cs = cs->next)
     rc_de_collect_condset(cs, tmp, &n);
 
-  lb->no_hits_trig = (l->start.has_hits || l->submit.has_hits || l->cancel.has_hits) ? 0 : 1;
+#ifdef RC_FIXPOINT_SKIP
+  lb->no_hits_trig = 1;   /* moving hit counts keep it evaluated, see Fixpoint skip */
+#else
+  /* (the triggers' has_hits, used here before, is a run-time flag: always 0 at this point,
+   * so a start condition counting frames of unchanged memory was skipped) */
+  hits = rc_de_condset_has_hits(l->start.requirement) || rc_de_condset_has_hits(l->submit.requirement) ||
+         rc_de_condset_has_hits(l->cancel.requirement);
+  for (cs = l->start.alternative; !hits && cs != NULL; cs = cs->next) hits = rc_de_condset_has_hits(cs);
+  for (cs = l->submit.alternative; !hits && cs != NULL; cs = cs->next) hits = rc_de_condset_has_hits(cs);
+  for (cs = l->cancel.alternative; !hits && cs != NULL; cs = cs->next) hits = rc_de_condset_has_hits(cs);
+  lb->no_hits_trig = hits ? 0 : 1;
+#endif
   hits = 0;
   for (cs = l->value.conditions; !hits && cs != NULL; cs = cs->next)
     hits = rc_de_condset_has_hits(cs);
@@ -6309,7 +6406,14 @@ static void rc_client_eval_achievement_range(rc_client_t* client,
 
     old_measured_value = trigger->measured_value;
     old_state = trigger->state;
+#ifdef RC_FIXPOINT_SKIP
+    g_rc_hits_moved = 0;
+#endif
     new_state = rc_evaluate_trigger(trigger, client->state.legacy_peek, client, rc_replay_L);
+#ifdef RC_FIXPOINT_SKIP
+    if (g_rc_hits_moved || trigger->state != old_state || trigger->measured_value != old_measured_value)
+      achievement->eval_next = 1;
+#endif
 #ifdef RC_DIRTY_EVAL
     /* a real eval with a guard true (and no PauseIf, by eligibility) went through the
      * ResetIf path: every hit count is now 0 -> later frames under the same guard are
@@ -6399,9 +6503,13 @@ static void rc_upd_resolve_one(rc_client_t* client, rc_modified_memref_t* mm, in
 #else
   (void)incr;
 #endif
+#ifdef RC_NO_RESOLVE_PROFILE   /* (two clock reads per chain cost real time on the Wii's ARM) */
+  rc_update_memref_value(&mm->memref.value, rc_get_modified_memref_value(mm, client->state.legacy_peek, client));
+#else
   { int64_t _r0 = esp_timer_get_time();   /* STEP 0: time only the real resolves */
   rc_update_memref_value(&mm->memref.value, rc_get_modified_memref_value(mm, client->state.legacy_peek, client));
   g_rc_upd_resolve_us += (uint32_t)(esp_timer_get_time() - _r0); }
+#endif
 #ifdef RC_SHADOW_VALUES
   rc_shadow_mirror(&mm->memref);
 #endif
@@ -6633,6 +6741,79 @@ static void rc_upd_serial(rc_client_t* client, rc_memrefs_t* memrefs, int incr) 
    * into the leaf-widx cache. Reset it here and arm the hooks for this walk only. */
   g_rc_u1_cursor = 0;
   g_rc_u1_active = 1;
+#ifdef RC_FAST_INDIRECT
+#ifdef RC_INLINE_PEEK
+#define RC_FP_PEEK(a, n) RC_INLINE_PEEK((a), (n))
+#else
+#define RC_FP_PEEK(a, n) peek((a), (n), client)
+#endif
+  {
+    /* With none of the adapter's snapshot hooks (the Wii-only module), a pointer step
+     * "read at (pointer) + constant" always resolves (rc_modified_memref_can_skip
+     * returns 0 for every INDIRECT read then): do it here directly. Same result as
+     * rc_upd_resolve_one; the hooks' cursor is unused without them. */
+    const int plain = !g_rc_phasec_read && !g_rc_u1_cached && !g_rc_u1_invalidate && !g_rc_leaf_unchanged &&
+                      !g_rc_undo_ptr;
+    const rc_peek_t peek = client->state.legacy_peek;
+    do {
+      rc_modified_memref_t* m = l->items;
+      const rc_modified_memref_t* e = m + l->count;
+      for (; m < e; ++m) {
+        if (plain && m->modifier.type == RC_OPERAND_CONST &&
+            (m->parent.type == RC_OPERAND_ADDRESS ||
+             /* {recall} of a remembered pointer: rc_evaluate_operand reads the
+              * remembered memref's current value the same way (no BCD/invert step) */
+             (m->parent.type == RC_OPERAND_RECALL && m->parent.memref_access_type == RC_OPERAND_ADDRESS &&
+              m->parent.value.memref))) {
+          /* The usual Wii pointer step pair, "0xG(ptr) & mask" then "read at that + offset",
+           * from a 32-bit unsigned value: computed inline, with the same results as
+           * rc_get_modified_memref_value (AND: unsigned & unsigned; INDIRECT: unsigned +
+           * unsigned, then rc_peek_value's 1/2/4-byte peek). A step whose inputs didn't
+           * change gets the same value back, so changed = 0 as can_skip would set. */
+          const rc_memref_value_t* pv = &m->parent.value.memref->value;
+          rc_memref_value_t* mv = &m->memref.value;
+          if (pv->type == RC_VALUE_TYPE_UNSIGNED &&
+              (m->parent.size == RC_MEMSIZE_32_BITS || m->parent.size == RC_MEMSIZE_32_BITS_BE) &&
+              (m->modifier_type == RC_OPERATOR_INDIRECT_READ ||
+               (m->modifier_type == RC_OPERATOR_AND && mv->type == RC_VALUE_TYPE_UNSIGNED))) {
+            uint32_t x = pv->value, nv;
+            if (m->parent.size == RC_MEMSIZE_32_BITS_BE)
+              x = (x >> 24) | ((x >> 8) & 0xFF00u) | ((x & 0xFF00u) << 8) | (x << 24);
+            if (m->modifier_type == RC_OPERATOR_AND) {
+              nv = x & m->modifier.value.num;
+            }
+            else {
+              x += m->modifier.value.num;
+              switch (mv->size) {
+                case RC_MEMSIZE_8_BITS:  nv = RC_FP_PEEK(x, 1); break;
+                case RC_MEMSIZE_16_BITS: nv = RC_FP_PEEK(x, 2); break;
+                case RC_MEMSIZE_32_BITS: nv = RC_FP_PEEK(x, 4); break;
+                default: nv = rc_peek_value(x, mv->size, peek, client); break;
+              }
+              ++g_rc_upd_resolves;
+            }
+            if (mv->value == nv) {
+              if (mv->changed)       /* (an unneeded store costs a cache write-back) */
+                mv->changed = 0;
+            }
+            else {
+              mv->prior = mv->value;
+              mv->value = nv;
+              mv->changed = 1;
+#ifdef RC_GROUP_CACHE
+              mv->stamp = g_rc_frame;
+#endif
+            }
+            continue;
+          }
+        }
+        rc_upd_resolve_one(client, m, incr);
+      }
+      l = l->next;
+    } while (l);
+  }
+  if (0)
+#endif
   do {
     rc_modified_memref_t* m = l->items;
     const rc_modified_memref_t* e = m + l->count;
@@ -6904,13 +7085,22 @@ static void rc_client_eval_leaderboard_range(rc_client_t* client,
                        * truth doesn't hinge on memory — NEVER skip, the
                        * state transition must be allowed to fire. */
         uint8_t dep_changed_now = 0;
-        for (di = 0; di < dn; ++di) {
-          if (leaderboard->dep_memrefs[di]->changed) { dep_changed_now = 1; break; }
+        if (rc_de_scan_hold(&leaderboard->scan_run)) {
+          dep_changed_now = 1;
+        }
+        else {
+          for (di = 0; di < dn; ++di) {
+            if (leaderboard->dep_memrefs[di]->changed) { dep_changed_now = 1; break; }
+          }
+          rc_de_scan_result(&leaderboard->scan_run, dep_changed_now || leaderboard->eval_next, leaderboard);
         }
         if (dep_changed_now || leaderboard->eval_next) {
           leaderboard->eval_next = dep_changed_now;   /* settle next frame too */
         } else {
           __atomic_fetch_add(&g_rc_lb_skipped, 1, __ATOMIC_RELAXED);
+#ifdef RC_TALLY_CHECK
+          { extern uint32_t g_rc_lb_skips; ++g_rc_lb_skips; }
+#endif
           continue;
         }
       }
@@ -6919,8 +7109,15 @@ static void rc_client_eval_leaderboard_range(rc_client_t* client,
 #endif
 
     leaderboard->par_old_state = lboard->state;
+#ifdef RC_FIXPOINT_SKIP
+    g_rc_hits_moved = 0;
+#endif
     leaderboard->par_new_state = (uint8_t)rc_evaluate_lboard(lboard, &leaderboard->value,
                                                              client->state.legacy_peek, client, NULL);
+#ifdef RC_FIXPOINT_SKIP
+    if (g_rc_hits_moved || lboard->state != leaderboard->par_old_state)
+      leaderboard->eval_next = 1;
+#endif
     leaderboard->par_evaluated = 1;
   }
 }
@@ -7466,6 +7663,9 @@ void rc_client_do_frame(rc_client_t* client)
       g_rc_save_us = (uint32_t)(esp_timer_get_time() - _sv0); }
 
     { int64_t _prof_t0 = esp_timer_get_time();
+#ifdef RC_GROUP_CACHE
+      ++g_rc_frame;                             /* stamps the values this update changes */
+#endif
       rc_client_update_memref_values(client);   /* resolve pointer chains (1330 modified_memrefs) */
       g_rc_undo_ptr = NULL;                     /* logging covers the update only */
       g_rc_undo_entries = _gc_undo ? g_rc_undo_n : 0;
@@ -7523,11 +7723,14 @@ void rc_client_do_frame(rc_client_t* client)
     if (client->game->pending_events & RC_CLIENT_GAME_PENDING_EVENT_PROGRESS_TRACKER)
       rc_client_do_frame_update_progress_tracker(client, client->game);
 
+    g_rc_lb_us = 0;
     if (client->state.hardcore || client->state.allow_leaderboards_in_softcore) {
+      int64_t _lb0 = esp_timer_get_time();
       for (subset = client->game->subsets; subset; subset = subset->next) {
         if (subset->active)
           rc_client_do_frame_process_leaderboards(client, subset);
       }
+      g_rc_lb_us = (uint32_t)(esp_timer_get_time() - _lb0);
     }
 
     richpresence = client->game->runtime.richpresence;

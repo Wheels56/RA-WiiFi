@@ -76,6 +76,10 @@ typedef struct rc_memref_value_t {
   uint8_t type;
   /* The type of memref (RC_MEMREF_TYPE_*) */
   uint8_t memref_type;
+#ifdef RC_GROUP_CACHE
+  /* g_rc_frame of the last update that changed the value (0 = never) */
+  uint32_t stamp;
+#endif
 }
 rc_memref_value_t;
 
@@ -278,6 +282,15 @@ struct rc_condset_t {
   uint8_t has_pause; /* DEPRECATED - just check num_pause_conditions != 0 */
   /* True if the set is currently paused. */
   uint8_t is_paused;
+#ifdef RC_COND_SKIP
+  /* lazily computed RC_CS_PURE_* bits (0 = not computed yet), see rc_condset_purity */
+  uint8_t purity;
+#endif
+#ifdef RC_GROUP_CACHE
+  /* the last evaluation's outputs (RC_GC_* bits; 0 = none kept) and its g_rc_frame */
+  uint8_t gc_out;
+  uint32_t gc_frame;
+#endif
 
 #ifdef RC_EVAL_PLAN
   /* Compact 16B-per-condition HOT array parallel to the trailing conditions[]
@@ -327,6 +340,14 @@ struct rc_trigger_t {
 
   /* True if the trigger has its own rc_memrefs_t */
   uint8_t has_memrefs;
+#ifdef RC_COND_SKIP
+  /* lazily computed: 1 = stateless (see rc_trigger_is_stateless), 2 = not, 0 = unknown */
+  uint8_t purity;
+#endif
+#ifdef RC_RESET_SKIP
+  /* 0 = every hit count is known to be 0 (see rc_reset_trigger_hitcounts) */
+  uint8_t hits_maybe;
+#endif
 };
 
 RC_EXPORT int RC_CCONV rc_trigger_size(const char* memaddr);

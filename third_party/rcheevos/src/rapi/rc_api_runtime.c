@@ -10,6 +10,15 @@
 #include <stdio.h>
 #include <string.h>
 
+/* RC_API_SLIM_FIELDS (the Wii-only module): text, picture and date fields of
+ * achievements and leaderboards may be missing (its download filter takes them
+ * out); they read as "" and 0, and no picture addresses are built. */
+#ifdef RC_API_SLIM_FIELDS
+#define RC_SLIM_STRING(out, response, field, name) (rc_json_get_optional_string(out, response, field, name, ""), 1)
+#else
+#define RC_SLIM_STRING(out, response, field, name) rc_json_get_required_string(out, response, field, name)
+#endif
+
 /* --- Resolve Hash --- */
 
 int rc_api_init_resolve_hash_request(rc_api_request_t* request, const rc_api_resolve_hash_request_t* api_params) {
@@ -141,9 +150,9 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
   while (rc_json_get_array_entry_object(achievement_fields, sizeof(achievement_fields) / sizeof(achievement_fields[0]), &iterator)) {
     if (!rc_json_get_required_unum(&achievement->id, response, &achievement_fields[0], "ID"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&achievement->title, response, &achievement_fields[1], "Title"))
+    if (!RC_SLIM_STRING(&achievement->title, response, &achievement_fields[1], "Title"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&achievement->description, response, &achievement_fields[2], "Description"))
+    if (!RC_SLIM_STRING(&achievement->description, response, &achievement_fields[2], "Description"))
       return RC_MISSING_VALUE;
     if (!rc_json_get_required_unum(&achievement->category, response, &achievement_fields[3], "Flags"))
       return RC_MISSING_VALUE;
@@ -151,10 +160,17 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
       return RC_MISSING_VALUE;
     if (!rc_json_get_required_string(&achievement->definition, response, &achievement_fields[5], "MemAddr"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&achievement->badge_name, response, &achievement_fields[7], "BadgeName"))
+    if (!RC_SLIM_STRING(&achievement->badge_name, response, &achievement_fields[7], "BadgeName"))
       return RC_MISSING_VALUE;
 
     rc_json_get_optional_string(&achievement->badge_url, response, &achievement_fields[13], "BadgeURL", "");
+#ifdef RC_API_SLIM_FIELDS
+    if (!achievement->badge_name[0]) {   /* no badge: no picture addresses to build */
+      achievement->badge_locked_url = "";
+      achievement->author = "";
+      goto slim_author_done;
+    }
+#endif
     if (!achievement->badge_url[0])
       achievement->badge_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT, achievement->badge_name);
 
@@ -167,7 +183,7 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
       achievement->author = last_author;
     }
     else {
-      if (!rc_json_get_required_string(&achievement->author, response, &achievement_fields[6], "Author"))
+      if (!RC_SLIM_STRING(&achievement->author, response, &achievement_fields[6], "Author"))
         return RC_MISSING_VALUE;
 
       if (achievement->author == NULL) {
@@ -181,11 +197,20 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
       }
     }
 
+#ifdef RC_API_SLIM_FIELDS
+  slim_author_done:
+    rc_json_get_optional_unum(&timet, &achievement_fields[8], "Created", 0);
+#else
     if (!rc_json_get_required_unum(&timet, response, &achievement_fields[8], "Created"))
       return RC_MISSING_VALUE;
+#endif
     achievement->created = (time_t)timet;
+#ifdef RC_API_SLIM_FIELDS
+    rc_json_get_optional_unum(&timet, &achievement_fields[9], "Modified", 0);
+#else
     if (!rc_json_get_required_unum(&timet, response, &achievement_fields[9], "Modified"))
       return RC_MISSING_VALUE;
+#endif
     achievement->updated = (time_t)timet;
 
     if (rc_json_field_string_matches(&achievement_fields[10], ""))
@@ -247,9 +272,9 @@ static int rc_api_process_fetch_game_data_leaderboards(rc_api_response_t* respon
   while (rc_json_get_array_entry_object(leaderboard_fields, sizeof(leaderboard_fields) / sizeof(leaderboard_fields[0]), &iterator)) {
     if (!rc_json_get_required_unum(&leaderboard->id, response, &leaderboard_fields[0], "ID"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&leaderboard->title, response, &leaderboard_fields[1], "Title"))
+    if (!RC_SLIM_STRING(&leaderboard->title, response, &leaderboard_fields[1], "Title"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&leaderboard->description, response, &leaderboard_fields[2], "Description"))
+    if (!RC_SLIM_STRING(&leaderboard->description, response, &leaderboard_fields[2], "Description"))
       return RC_MISSING_VALUE;
     if (!rc_json_get_required_string(&leaderboard->definition, response, &leaderboard_fields[3], "Mem"))
       return RC_MISSING_VALUE;

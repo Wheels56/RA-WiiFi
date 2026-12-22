@@ -30,8 +30,8 @@ def run(args):
     if r.returncode: print("\n".join(lines[-30:]))
     return r.returncode
 o = out.replace("\\", "/") + "/"
-if run(common + ["/DCA_IMPL", "/c", "/Fo" + o, os.path.join(HERE, "count_alloc.c"), os.path.join(HERE, "measure_rc.c"), os.path.join(HERE, "..", "json_slim.c"), os.path.join(HERE, "census.c")]): sys.exit(1)
+if run(common + ["/DCA_IMPL", "/c", "/Fo" + o, os.path.join(HERE, "count_alloc.c"), os.path.join(HERE, "measure_rc.c"), os.path.join(HERE, "..", "json_slim.c"), os.path.join(HERE, "census.c"), os.path.join(ROOT, "wii_module", "wiionly", "wo_heap.c")]): sys.exit(1)
 if run(common + ["/FI" + os.path.join(HERE, "count_alloc.h"), "/c", "/Fo" + o] + srcs): sys.exit(1)
-objs = [os.path.join(out, os.path.splitext(os.path.basename(s))[0] + ".obj") for s in srcs + ["count_alloc.c", "measure_rc.c", "json_slim.c", "census.c"]]
+objs = [os.path.join(out, os.path.splitext(os.path.basename(s))[0] + ".obj") for s in srcs + ["count_alloc.c", "measure_rc.c", "json_slim.c", "census.c", "wo_heap.c"]]
 if run((["-m32"] if M32 else []) + ["/nologo", "/MT", "/Fe" + os.path.join(out, "measure_rc.exe")] + objs): sys.exit(1)
 print("built", os.path.join(out, "measure_rc.exe"))

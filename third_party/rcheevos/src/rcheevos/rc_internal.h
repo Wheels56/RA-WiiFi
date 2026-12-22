@@ -415,6 +415,34 @@ void rc_transform_memref_value(rc_typed_value_t* value, uint8_t size);
 uint32_t rc_transform_operand_value(uint32_t value, const rc_operand_t* self);
 uint32_t rc_peek_value(uint32_t address, uint8_t size, rc_peek_t peek, void* ud);
 
+#ifdef RC_EVAL_COUNTS
+/* running totals for the adapter's report (trigger.c) */
+extern volatile uint32_t g_rc_n_trig, g_rc_n_group, g_rc_n_cond, g_rc_n_lb, g_rc_n_lb_started, g_rc_n_value;
+#define RC_COUNT(x) (++(x))
+#else
+#define RC_COUNT(x) ((void)0)
+#endif
+
+#ifdef RC_COND_SKIP
+/* Skipping evaluations whose result is unused and that change nothing but the
+ * cosmetic tallies of conditions without a hit target (the same class of
+ * difference as RC_SHORT_CIRCUIT). Runtime toggle g_rc_cond_skip. */
+#define RC_CS_PURE_COMPUTED  1
+#define RC_CS_PURE_ALT       2   /* no pause/reset/hit target/AddHits/SubHits/measured */
+#define RC_CS_PURE_STATELESS 4
+#ifdef RC_GROUP_CACHE
+#define RC_CS_GC_DELTA   8   /* reads a Delta: also needs the frame before the kept result unchanged */
+#define RC_CS_GC_NEVER  16   /* an operand the cache can't follow: always evaluate */
+extern volatile int g_rc_group_cache;
+extern uint32_t g_rc_frame;
+extern uint32_t g_rc_gc_hits;
+#endif   /* no hit target/AddHits/SubHits/measured */
+extern volatile int g_rc_cond_skip;
+extern volatile uint32_t g_rc_cs_skipped;
+uint8_t rc_condset_purity(rc_condset_t* self);
+int rc_trigger_is_stateless(rc_trigger_t* self);
+#endif
+
 void rc_memrefs_init(rc_memrefs_t* memrefs);
 void rc_memrefs_destroy(rc_memrefs_t* memrefs);
 uint32_t rc_memrefs_count_memrefs(const rc_memrefs_t* memrefs);
@@ -568,6 +596,23 @@ RC_ALLOW_ALIGN(rc_condset_with_trailing_conditions_t)
 rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse);
 int rc_test_condset(rc_condset_t* self, rc_eval_state_t* eval_state);
 void rc_reset_condset(rc_condset_t* self);
+#ifdef RC_ALIGN_CONDITIONS
+extern int g_rc_align_conditions;   /* only during wo_preparse.c's two passes, see condset.c */
+#endif
+#ifdef RC_RESET_SKIP
+/* the conditions whose hit count went from 0 to 1 since g_rc_tally_n was zeroed
+ * (single-threaded builds only); more than RC_TALLY_MAX: the list is incomplete */
+#define RC_TALLY_MAX 48
+extern rc_condition_t* g_rc_tally[RC_TALLY_MAX];
+extern uint32_t g_rc_tally_n;
+/* Set when an evaluation changes a hit count that can matter: one with a target, or an
+ * AddHits/SubHits. (The counts of other conditions are never read for a result.) With this
+ * still 0, the same state and settled memory, evaluating again must give the same result:
+ * see "Fixpoint skip" in rc_client.c. Never cleared here. */
+extern uint8_t g_rc_hits_moved;
+#define RC_HITS_MATTER(c) ((c)->required_hits != 0 || (c)->type == RC_CONDITION_ADD_HITS || \
+                           (c)->type == RC_CONDITION_SUB_HITS)
+#endif
 rc_condition_t* rc_condset_get_conditions(rc_condset_t* self);
 #ifdef RC_EVAL_PLAN
 /* Compact HOT per-condition eval record (see project_compiled_eval). 16B, 4 per cache
