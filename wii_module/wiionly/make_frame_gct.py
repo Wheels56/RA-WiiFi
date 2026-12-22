@@ -1,4 +1,8 @@
-"""Write the frame-counter Gecko code (sd:/codes/<GAMEID>.gct) for the Wii-only module.
+"""Write RA-WiiFi's Gecko code (sd:/codes/<GAMEID>.gct) on a PC. The RA-WiiFi Hasher
+app does the same on the Wii.
+
+By default this is the frame counter with the on-screen icons (wii_popup/popup.gct);
+--counter-only writes just the frame counter described here:
 
 USB Loader GX (Ocarina on, hook type VBI) runs this code on every vertical
 retrace. It adds 1 to a counter at physical MEM1 0x2FF8, through the uncached
@@ -7,7 +11,7 @@ counter and runs one achievement check per retrace, locked to the game's
 frames; if the counter stops for a second (no code, loading), it falls back to
 its 60 Hz timer. These are the same instructions WiiFlow's RA hook uses.
 
-    python make_frame_gct.py OUT_DIR GAMEID [GAMEID ...]
+    python make_frame_gct.py [--counter-only] OUT_DIR GAMEID [GAMEID ...]
 """
 import os
 import struct
@@ -27,12 +31,17 @@ CODE = [
 
 
 def main():
-    if len(sys.argv) < 3:
+    args = [a for a in sys.argv[1:] if a != "--counter-only"]
+    if len(args) < 2:
         sys.exit(__doc__)
-    out = sys.argv[1]
+    out = args[0]
     os.makedirs(out, exist_ok=True)
-    data = struct.pack(">%dI" % len(CODE), *CODE)
-    for gid in sys.argv[2:]:
+    if "--counter-only" in sys.argv:
+        data = struct.pack(">%dI" % len(CODE), *CODE)
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        data = open(os.path.join(here, "..", "..", "wii_popup", "popup.gct"), "rb").read()
+    for gid in args[1:]:
         if len(gid) != 6 or not gid.isalnum():
             sys.exit("not a 6-character game ID: " + gid)
         path = os.path.join(out, gid.upper() + ".gct")

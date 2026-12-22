@@ -20,3 +20,5 @@ wii_module/feas/v3_nostr/
 wii_module/feas/v_stream/
 wii_module/wiionly/wo_report*.txt
 wii_hasher/build/
+wii_popup/build/
+wii_popup/popup.bin

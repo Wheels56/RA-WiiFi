@@ -117,7 +117,10 @@ static u32 pp_runs, pp_gap_tk, pp_gaps, pp_max_tk, pp_small, pp_mid, pp_big, pp_
  * runs, the check thread has just been preempted, so IOS holds its registers in its
  * thread record: find that record once (kernel memory, via MLOAD's kernel call: a
  * word inside the frame stack, then 8 bytes on, a PC inside our code) and read the
- * saved PC each tick. The PC fetches the samples over UDP (RAWOP / RAWOR). */
+ * saved PC each tick. The PC fetches the samples over UDP (RAWOP / RAWOR).
+ * Left out of normal builds (WO_EXTRA_DEFS=-DWO_PROFILER puts it in). */
+static volatile u32 g_in_check;
+#ifdef WO_PROFILER
 #define PROF_N   (WO_PROF_SIZE / 4u)
 #define PROF_BUF ((volatile u32 *)(WO_AREA_BASE + WO_PROF_OFF))
 /* areas searched (pages missing from the page table are skipped) */
@@ -126,7 +129,7 @@ static const u32 pf_hi[] = { 0x139B0000u, 0x138A0000u, 0x13AE0000u, 0x13CC0000u,
 #define PF_AREAS 6u
 #define PROF_IN_STACK(v) ((v) >= WO_STACKS_BASE && (v) < WO_STACKS_BASE + WO_FRAME_STACK)
 #define PROF_IN_CODE(v)  ((v) >= 0x136DC000u && (v) < 0x13700000u)
-static volatile u32 g_in_check, pf_n, pf_tcb, pf_cands, pf_miss, pf_area, pf_scan, pf_ticks, pf_pages, pf_prio, pf_ok, pf_vt, pf_vchg, pf_vlast;
+static volatile u32 pf_n, pf_tcb, pf_cands, pf_miss, pf_area, pf_scan, pf_ticks, pf_pages, pf_prio, pf_ok, pf_vt, pf_vchg, pf_vlast;
 
 __attribute__((target("arm"), noinline)) static s32 prof_find_k(void *in, void *out)
 {
@@ -216,6 +219,7 @@ static void prof_tick(void)
 	if (pc) PROF_BUF[pf_n++] = pc;
 	else pf_miss++;
 }
+#endif
 
 static void preempt_probe(void)
 {
@@ -457,9 +461,48 @@ static void led_step(void)
 	else if (led_mode == 3) led_set(((led_until - now) / 200u) % 2u == 0 && (led_until - now) > 400u);
 }
 
+/* ---- on-screen icons (wii_popup): written into the game's code list ----
+ * The hasher app's code file draws them; this only says which one. Without that
+ * code loaded (Ocarina off, an older file) nothing is written. */
+enum { ICON_NONE, ICON_LOADING, ICON_READY, ICON_TROPHY };
+static u32 icon_want, icon_sent, icon_n, icon_writes;
+
+static void icon_set(u32 icon)
+{
+	icon_want = ++icon_n << 8 | icon;
+}
+
+/* also looks for cheat codes: once a second until the icon code is found, then
+ * every 5 s (codes can be added mid-game) */
+static void codes_step(void)
+{
+	static u32 last_scan;
+	u32 now = fr_clock_ms();
+	if (!last_scan || now - last_scan >= (cheat_scan_icons ? 5000u : 1000u)) {
+		u32 c = cheat_scan();
+		last_scan = now ? now : 1u;
+		if (g_cheats != CHEATS_FOUND) {
+			g_cheats = c;
+			if (c == CHEATS_FOUND)
+				wo_core_cheats_found();
+		}
+	}
+	if (cheat_scan_icons && icon_sent != icon_want) {
+		volatile u32 *m = (volatile u32 *)cheat_scan_icons;
+		os_sync_before_read((void *)m, 32);
+		if (m[0] == 0x52415769u && m[1] == 0x69506F70u) {   /* "RAWiiPop", still there */
+			m[2] = icon_want;                /* (alone in its cache line: popup.c) */
+			os_sync_after_write((void *)m, 32);
+			icon_sent = icon_want;
+			icon_writes++;
+		}
+	}
+}
+
 static void on_unlock(uint32_t id, uint32_t points)
 {
 	(void)id; (void)points;
+	icon_set(ICON_TROPHY);
 	led_start(2, 3000);
 }
 
@@ -577,7 +620,7 @@ static const char *find_hash(const u8 *id)
 
 static u32 frame_thread(void *arg)
 {
-	u32 prev, cur, last_change, next_tick, last_problem = 0;
+	u32 prev, cur, last_change, next_tick, last_problem = 0, loading = 1;
 	(void)arg;
 
 	g_disc_ver = read_disc_version();
@@ -611,8 +654,11 @@ static u32 frame_thread(void *arg)
 		wo_core_set_peek(fast_peek);
 	g_core_ready = 1;
 	g_step = "waiting for Wi-Fi";
-	while (!g_net_up)
+	icon_set(ICON_LOADING);                    /* until the achievements are loaded */
+	while (!g_net_up) {
+		codes_step();
 		fr_sleep(200);
+	}
 	g_step = "running rcheevos";
 	g_acct_state = read_account();
 	if (g_acct_state == 1) g_acct_from = "NAND (hasher app)";
@@ -621,6 +667,8 @@ static u32 frame_thread(void *arg)
 	else if (WO_USER[0]) wo_core_start(WO_USER, WO_TOKEN, g_hash);
 	else {
 		g_step = "not signed in: run the RA-WiiFi Hasher app and press 1";
+		icon_set(ICON_NONE);
+		codes_step();
 		for (;;) fr_sleep(60000);
 	}
 
@@ -663,15 +711,11 @@ static u32 frame_thread(void *arg)
 			led_start(3, 900);                 /* trouble signing in or loading */
 			last_problem = now;
 		}
-		{   /* cheat codes: at the start, then every 5 s (codes can be added mid-game) */
-			static u32 last_scan;
-			if (g_cheats != CHEATS_FOUND && (!last_scan || now - last_scan >= 5000u)) {
-				last_scan = now ? now : 1u;
-				g_cheats = cheat_scan();
-				if (g_cheats == CHEATS_FOUND)
-					wo_core_cheats_found();
-			}
+		if (loading && (st->ra_guess || (st->game_id && st->frames))) {
+			loading = 0;                       /* ready, or RA has nothing for this disc version */
+			icon_set(st->ra_guess ? ICON_NONE : ICON_READY);
 		}
+		codes_step();
 		led_step();
 		g_fr_loops++;
 		fr_sleep(2);
@@ -944,7 +988,8 @@ static void build_report(void)
 		o = put(o, " source "); o = put(o, g_frame_src == 1 ? "hook" : g_frame_src == 2 ? "timer" : "-");
 		o = put(o, " (hook "); o = put_u(o, g_hook_frames); o = put(o, " timer "); o = put_u(o, g_timer_frames);
 		o = put(o, " skipped "); o = put_u(o, g_hook_skipped);
-		o = put(o, g_cheats == CHEATS_FOUND ? " CHEATS (hardcore off)" : g_cheats == CHEATS_FRAME_CODE_ONLY ? " codes: frame counter only" : " codes: none");
+		o = put(o, g_cheats == CHEATS_FOUND ? " CHEATS (hardcore off)" : g_cheats == CHEATS_FRAME_CODE_ONLY ? " codes: ours only" : " codes: none");
+		o = put(o, " icons "); o = put_x(o, cheat_scan_icons); o = put(o, " sent "); o = put_u(o, icon_writes);
 		o = put(o, ") cost_us avg "); o = put_u(o, st->frame_us_avg); o = put(o, " max "); o = put_u(o, st->frame_us_max);
 		o = put(o, WO_NO_GAME_READS ? " NO-GAME-READS unlocks_kept_local " : "");
 		if (WO_NO_GAME_READS) o = put_u(o, g_fake_awards);
@@ -970,11 +1015,13 @@ static void build_report(void)
 			o = put(o, ", 50-500 us "); o = put_u(o, pp_mid); o = put(o, ", longer "); o = put_u(o, pp_big);
 			o = put(o, "; longest "); o = put_u(o, pp_max_tk * 1000u / 1898u); o = put(o, " us; probes "); o = put_u(o, pp_runs); o = put(o, ")");
 		}
+#ifdef WO_PROFILER
 		o = put(o, "\nprofiler: record "); o = put_x(o, pf_tcb); o = put(o, " candidates "); o = put_u(o, pf_cands);
 		o = put(o, " samples "); o = put_u(o, pf_n); o = put(o, " misses "); o = put_u(o, pf_miss);
 		o = put(o, " ticks "); o = put_u(o, pf_ticks); o = put(o, " area "); o = put_u(o, pf_area);
 		o = put(o, " at "); o = put_x(o, pf_scan); o = put(o, " pages "); o = put_u(o, pf_pages);
 		o = put(o, " main_prio "); o = put_u(o, pf_prio);
+#endif
 		o = put(o, "\nrequests: ok "); o = put_u(o, st->req_ok); o = put(o, " failed "); o = put_u(o, st->req_fail);
 		o = put(o, " last "); o = put(o, st->last_api); o = put(o, " http "); o = put_s(o, st->last_status);
 		o = put(o, " body "); o = put_u(o, st->last_body_in); o = put(o, " kept "); o = put_u(o, st->last_body_kept);
@@ -1059,6 +1106,7 @@ static void serve(u32 ms)
 			memcpy(f_peer, from, 8);
 			f_have_peer = 1;
 			send_report(from);
+#ifdef WO_PROFILER
 		} else if (r >= 9 && !memcmp(n_io, "RAWOP", 5)) {
 			/* profiler samples from index i: "RAPF", count, i, record address, up to 256 PCs */
 			u32 i = n_io[5] | (n_io[6] << 8) | (n_io[7] << 16) | ((u32)n_io[8] << 24), k;
@@ -1069,6 +1117,7 @@ static void serve(u32 ms)
 			(void)so_send_on(n_top, n_params, f_udp, f_bounce, 16u + 4u * k, from);
 		} else if (r >= 5 && !memcmp(n_io, "RAWOR", 5)) {
 			pf_n = 0;                          /* start a new sample run */
+#endif
 		}
 	}
 }
@@ -1168,6 +1217,7 @@ int main(void)
 			main_sleep(2000);
 		}
 	}
+#ifdef WO_PROFILER
 	/* nothing more for main but the profiler's 1 ms tick */
 	pf_prio = (u32)os_thread_get_priority(0);
 	q = os_message_queue_create(forever_buf, 1);
@@ -1180,5 +1230,9 @@ int main(void)
 		else
 			prof_tick();
 	}
+#else
+	for (;;)                                   /* nothing more for main to do */
+		main_sleep(60000);
+#endif
 	return 0;
 }

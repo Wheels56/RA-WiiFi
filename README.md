@@ -114,13 +114,27 @@ RetroAchievements account.
 
 Adding a game later only needs another run of the hasher, not a reinstall.
 
+### Frame lock and on-screen icons
+
+The hasher also writes `sd:/codes/<game ID>.gct` for each game. In USB Loader GX, turn **Ocarina**
+on for the game and set **Hook type** to **VBI**. The code does two things:
+
+- it counts the game's frames, so achievements are checked once per frame;
+- it shows small icons in the bottom right corner: gray dots while signing in and downloading, a
+  green check mark for 5 seconds when the achievements are ready, and a gold trophy for 5 seconds
+  when you unlock one.
+
+Files that already hold other codes are left alone; those games get no icons, and codes count as
+cheats. Without the code file everything still works, using a timer and the disc-slot light. The
+Wii + PC version accepts the same file but doesn't drive the icons yet.
+
 The module holds no account details or game list. Unlocks are shown by the disc-slot LED (fast
 blinking for 3 s). Achievements you've already unlocked aren't loaded, to save memory. It maps
 memory IOS leaves unused (about 2.9 MB) for the achievement data, so
 even the largest Wii sets fit. Disc versions whose hash RetroAchievements doesn't list, or lists
 without achievements, are skipped. Softcore only for now.
 
-Sources: `wii_module/wiionly` (module), `wii_hasher` (app; built with devkitPPC/libogc:
+Sources: `wii_module/wiionly` (module), `wii_popup` (frame counter and icons; `bash wii_popup/build.sh`), `wii_hasher` (app; built with devkitPPC/libogc:
 `bash wii_hasher/build.sh`), `wii_module/feas` (memory and feasibility tests),
 `wii_hasher/wii_hash.py` (the same hash on a PC).
 

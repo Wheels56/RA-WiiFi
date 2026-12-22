@@ -7,10 +7,11 @@
  * sd:/rawifi/games.txt). Games already in the table are skipped unless you ask
  * for a full rehash. Game files are only read.
  *
- * It also writes the frame-counter Gecko code for each game in the table to
- * sd:/codes/<ID>.gct (USB Loader GX: Ocarina on, hook type VBI), which lets the
- * module check achievements once per game frame. A .gct that already holds other
- * codes is left alone. */
+ * It also writes RA-WiiFi's Gecko code (wii_popup) for each game in the table to
+ * sd:/codes/<ID>.gct (USB Loader GX: Ocarina on, hook type VBI): the frame counter
+ * that lets the module check achievements once per game frame, and the on-screen
+ * icons (loading, ready, unlocked). RA-WiiFi's own older files are replaced; a
+ * .gct that holds other codes is left alone. */
 #include <gccore.h>
 #include <wiiuse/wpad.h>
 #include <fat.h>
@@ -25,6 +26,7 @@
 #include <unistd.h>
 #include "md5.h"
 #include "login.h"
+#include "../../wii_popup/popup_gct.h"   /* the code file, as words (big-endian like the Wii) */
 
 #define NAND_PATH "/shared2/rawifi.txt"
 #define SD_DIR    "sd:/rawifi"
@@ -232,52 +234,59 @@ static s32 save_nand(void)
 	return r == len ? 0 : (r < 0 ? r : -1);
 }
 
-/* ---- frame-counter codes (sd:/codes/<ID>.gct, as wii_module/wiionly/make_frame_gct.py) ---- */
+/* ---- code files (sd:/codes/<ID>.gct): frame counter + icons ---- */
 #define CODES_DIR "sd:/codes"
-static const u32 g_frame_gct[] = {
-	0x00D0C0DE, 0x00D0C0DE,   /* GCT header */
-	0xC0000000, 0x00000003,   /* C0: run 3 lines of PowerPC code on every retrace */
-	0x3D60C000,               /* lis  r11, 0xC000      (uncached MEM1) */
-	0x818B2FF8,               /* lwz  r12, 0x2FF8(r11) */
-	0x398C0001,               /* addi r12, r12, 1 */
-	0x918B2FF8,               /* stw  r12, 0x2FF8(r11) */
-	0x4E800020,               /* blr */
-	0x60000000,               /* nop */
-	0xF0000000, 0x00000000,   /* end of codes */
+/* the first version's file: the frame counter alone */
+static const u32 g_old_gct[] = {
+	0x00D0C0DE, 0x00D0C0DE, 0xC0000000, 0x00000003, 0x3D60C000, 0x818B2FF8,
+	0x398C0001, 0x918B2FF8, 0x4E800020, 0x60000000, 0xF0000000, 0x00000000,
 };
 
-/* 0 written, 1 already there, 2 kept (other codes in it), -1 error */
-static int write_frame_code(const char *id)
+/* Is this file only RA-WiiFi's code (any version)? One C0 code that fills the
+ * list, and it's the old counter or has the icons' marker. */
+static int is_our_gct(const u32 *w, u32 bytes)
 {
+	u32 n = bytes / 4, i;
+	if (bytes == sizeof g_old_gct && !memcmp(w, g_old_gct, bytes)) return 1;
+	if (bytes % 8 || n < 8 || w[0] != 0x00D0C0DE || w[1] != 0x00D0C0DE || w[2] != 0xC0000000) return 0;
+	if (w[3] != (n - 6) / 2 || w[n - 2] != 0xF0000000 || w[n - 1] != 0) return 0;
+	for (i = 4; i + 1 < n - 2; i++)
+		if (w[i] == 0x52415769 && w[i + 1] == 0x69506F70) return 1;   /* "RAWiiPop" */
+	return 0;
+}
+
+/* 0 written, 1 already there, 2 kept (other codes in it), -1 error */
+static int write_code_file(const char *id)
+{
+	static u32 old[0xD58 / 4 + 1];         /* (the loader's space for codes, and a bit) */
 	char path[32];
-	u8 old[sizeof g_frame_gct + 1];
 	FILE *f;
 	size_t n;
 	snprintf(path, sizeof path, CODES_DIR "/%s.gct", id);
 	if ((f = fopen(path, "rb"))) {
 		n = fread(old, 1, sizeof old, f);
 		fclose(f);
-		if (n == sizeof g_frame_gct && !memcmp(old, g_frame_gct, n)) return 1;
-		if (n > 0) return 2;               /* someone's own codes: not ours to replace */
+		if (n == sizeof popup_gct && !memcmp(old, popup_gct, n)) return 1;
+		if (n > 0 && !is_our_gct(old, n)) return 2;   /* someone's own codes: not ours to replace */
 	}
 	mkdir(CODES_DIR, 0777);
 	if (!(f = fopen(path, "wb"))) return -1;
-	n = fwrite(g_frame_gct, 1, sizeof g_frame_gct, f);   /* (big-endian already, like the Wii) */
-	fclose(f);
-	return n == sizeof g_frame_gct ? 0 : -1;
+	n = fwrite(popup_gct, 1, sizeof popup_gct, f);
+	if (fclose(f)) return -1;
+	return n == sizeof popup_gct ? 0 : -1;
 }
 
-static void write_frame_codes(void)
+static void write_code_files(void)
 {
 	int i, made = 0, had = 0, kept = 0, bad = 0;
 	for (i = 0; i < g_n; i++) {
-		int r = write_frame_code(g_tab[i].id);
+		int r = write_code_file(g_tab[i].id);
 		if (r == 0) made++;
 		else if (r == 1) had++;
-		else if (r == 2) { kept++; printf("  %s.gct has other codes: left as it is (hardcore stays off with cheats).\n", g_tab[i].id); }
+		else if (r == 2) { kept++; printf("  %s.gct has other codes: left as it is (no icons; hardcore stays off).\n", g_tab[i].id); }
 		else bad++;
 	}
-	printf("  Frame-lock codes in %s: %d written, %d already there", CODES_DIR, made, had);
+	printf("  Frame-lock and icon codes in %s: %d written, %d already there", CODES_DIR, made, had);
 	if (kept) printf(", %d left alone", kept);
 	if (bad) printf(", %d couldn't be written", bad);
 	printf(".\n  (USB Loader GX: turn Ocarina on, hook type VBI.)\n");
@@ -468,7 +477,7 @@ static void hash_games(int rehash)
 	}
 	printf("\n  %d added, %d failed, %d in the table%s.\n", added, failed, g_n, rehash ? " (rehashed)" : "");
 	save_sd();
-	write_frame_codes();
+	write_code_files();
 	if (added || rehash) {
 		r = save_nand();
 		if (r) printf("  Couldn't save to NAND (%d). The SD copy is at %s.\n", (int)r, SD_PATH);

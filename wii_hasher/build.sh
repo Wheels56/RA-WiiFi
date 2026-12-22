@@ -20,8 +20,9 @@ if [ ! -f "$HERE/build/bear/.done" ]; then
   done; wait; touch "$HERE/build/bear/.done"
 fi
 $CC "${FL[@]}" -Os "${BD[@]}" "-I$WO" -c "$WO/ra_https.c" -o "$HERE/build/ra_https.o"
+$CC "${FL[@]}" -Os "-I$WO" -c "$WO/wo_inflate.c" -o "$HERE/build/wo_inflate.o"
 $CC "${FL[@]}" "-I$WO" -c "$HERE/source/login.c" -o "$HERE/build/login.o"
-$CC -mrvl -mcpu=750 -meabi -mhard-float -Wl,--gc-sections "$HERE/build/main.o" "$HERE/build/md5.o" "$HERE/build/login.o" "$HERE/build/ra_https.o" "$HERE"/build/bear/*.o "-L$DKP/libogc/lib/wii" -lfat -lwiiuse -lbte -logc -lm -o "$HERE/build/hasher.elf"
+$CC -mrvl -mcpu=750 -meabi -mhard-float -Wl,--gc-sections "$HERE/build/main.o" "$HERE/build/md5.o" "$HERE/build/login.o" "$HERE/build/ra_https.o" "$HERE/build/wo_inflate.o" "$HERE"/build/bear/*.o "-L$DKP/libogc/lib/wii" -lfat -lwiiuse -lbte -logc -lm -o "$HERE/build/hasher.elf"
 $DKP/tools/bin/elf2dol "$HERE/build/hasher.elf" "$OUT/boot.dol"
 cp "$HERE/meta.xml" "$OUT/meta.xml"
 ls -l "$OUT"
