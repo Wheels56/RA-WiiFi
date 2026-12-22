@@ -1,6 +1,6 @@
 /* ra_https.c: HTTPS POSTs to retroachievements.org with BearSSL, trimmed to
  * what that server needs (TLS 1.2, ECDHE-ECDSA with ChaCha20-Poly1305, chain
- * checked against GTS Root R4). Grown from feas/ra_tls.c: HTTP/1.0 so a reply
+ * checked against GTS Root R4, and the list from ra_https_set_anchors). Grown from feas/ra_tls.c: HTTP/1.0 so a reply
  * is never chunked, the body streamed to a callback as it arrives (the game
  * data is filtered on the way in and never held whole), and the server's
  * Date header returned so the caller learns the real time. */
@@ -67,6 +67,38 @@ typedef struct {
 static const uint16_t suites[] = {
 	BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 };
+
+/* who may sign the server's certificate: GTS Root R4, or that and the saved list */
+static const br_x509_trust_anchor *g_tas = TAs;
+static uint32_t g_ntas = 1;
+
+uint32_t ra_https_set_anchors(const unsigned char *b, size_t len, void *mem)
+{
+	br_x509_trust_anchor *ta = (br_x509_trust_anchor *)mem;
+	size_t o = 6;
+	uint32_t i, n;
+	if (len < 6 || memcmp(b, "RACA\1", 5) || !(n = b[5]) || n >= RA_MAX_ANCHORS) return 0;
+	memset(ta, 0, RA_ANCHORS_SIZE);
+	ta[0] = TAs[0];
+	for (i = 1; i <= n; i++) {
+		size_t dn, q;
+		if (len - o < 3) return 0;
+		dn = b[o + 1]; q = b[o + 2];
+		if (len - o - 3 < dn + q) return 0;
+		ta[i].dn.data = (unsigned char *)b + o + 3;
+		ta[i].dn.len = dn;
+		ta[i].flags = BR_X509_TA_CA;
+		ta[i].pkey.key_type = BR_KEYTYPE_EC;
+		ta[i].pkey.key.ec.curve = b[o];
+		ta[i].pkey.key.ec.q = (unsigned char *)b + o + 3 + dn;
+		ta[i].pkey.key.ec.qlen = q;
+		o += 3 + dn + q;
+	}
+	if (o != len) return 0;
+	g_tas = ta;
+	g_ntas = n + 1;
+	return g_ntas;
+}
 
 uint32_t ra_https_ctx_size(void)
 {
@@ -216,7 +248,7 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	br_ssl_engine_set_poly1305(&t->cc.eng, &br_poly1305_ctmul_run);
 	br_ssl_engine_set_chapol(&t->cc.eng, &br_sslrec_in_chapol_vtable, &br_sslrec_out_chapol_vtable);
 
-	br_x509_minimal_init(&t->xc, &br_sha256_vtable, TAs, 1);
+	br_x509_minimal_init(&t->xc, &br_sha256_vtable, g_tas, g_ntas);
 	br_x509_minimal_set_hash(&t->xc, br_sha256_ID, &br_sha256_vtable);
 	br_x509_minimal_set_hash(&t->xc, br_sha384_ID, &br_sha384_vtable);
 	br_x509_minimal_set_ecdsa(&t->xc, &RA_EC_PRIME, &RA_ECDSA);

@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include "drives.h"
 #include "login.h"
+#include "setup.h"
 #include "../../wii_popup/popup_gct.h"   /* the code file, as words (big-endian like the Wii) */
 
 #define NAND_PATH "/shared2/rawifi.txt"
@@ -187,6 +188,7 @@ u32 hasher_buttons(void)
 	if (g & PAD_BUTTON_A) w |= WPAD_BUTTON_A;
 	if (g & PAD_BUTTON_START) w |= WPAD_BUTTON_HOME;
 	if (g & PAD_TRIGGER_Z) w |= WPAD_BUTTON_PLUS;
+	if (g & PAD_TRIGGER_L) w |= WPAD_BUTTON_MINUS;
 	if (g & PAD_BUTTON_B) w |= WPAD_BUTTON_B;
 	if (g & PAD_BUTTON_Y) w |= WPAD_BUTTON_1;
 	if (g & PAD_BUTTON_X) w |= WPAD_BUTTON_2;
@@ -201,7 +203,7 @@ static u32 wait_button(void)
 {
 	u32 b;
 #ifdef TEST_DRIVE_ON_SD
-	static const u32 press[] = { WPAD_BUTTON_A, 1, WPAD_BUTTON_B, 1, WPAD_BUTTON_PLUS, 1 };   /* (test/: no one at the buttons) */
+	static const u32 press[] = { WPAD_BUTTON_MINUS, 1, WPAD_BUTTON_MINUS, 1, WPAD_BUTTON_A, 1, WPAD_BUTTON_B, 1, WPAD_BUTTON_PLUS, 1 };   /* (test/: no one at the buttons) */
 	static u32 k;
 	char p[32];
 	FILE *f;
@@ -215,6 +217,48 @@ static u32 wait_button(void)
 
 static void hash_disc(void);
 static void hash_games(int rehash);
+
+/* get the d2x cIOS Installer ready for the RA-WiiFi cIOS (it does the installing) */
+static void setup_cios(void)
+{
+	const char *root = 0;
+	char p[64];
+	struct stat st;
+	int k, r;
+	printf("\x1b[2J\x1b[2;0H  Setting up the d2x cIOS Installer...\n\n");
+	if (*(vu16 *)0xCD8005A0 == 0xCAFE) {
+		printf("  This is a Wii U. RA-WiiFi hasn't been tested on one, so this stops here.\n\n  Press any button.\n");
+		wait_button();
+		return;
+	}
+	for (k = 0; (root = drives_save_root(k)); k++) {
+		snprintf(p, sizeof p, "%.8s/apps/d2x-cios-installer/boot.dol", root);
+		if (!stat(p, &st)) break;
+	}
+	if (!root) {
+		printf("  The d2x cIOS Installer isn't on the SD card.\n\n");
+		printf("  On a PC, unzip d2x-v11-beta3.zip onto the card, then try again:\n");
+		printf("  github.com/wiidev/d2x-cios/releases\n\n  Press any button.\n");
+		wait_button();
+		return;
+	}
+	r = setup_installer(root);
+	if (r >= 0) {
+		r = hasher_save_authorities();
+		printf("  %s\n\n", r ? "Ready, but the certificate list couldn't be saved to NAND." : "Ready. Nothing is installed yet.");
+		printf("  Next, back in the Homebrew Channel:\n");
+		printf("  1. If you have no NAND backup, make one with BootMii first.\n");
+		printf("  2. Open the d2x cIOS Installer and choose:\n");
+		printf("       cIOS      d2x-v11-beta3-ra\n");
+		printf("       base      56\n");
+		printf("       slot      an EMPTY one, such as 246 (not 248 to 251)\n");
+		printf("       revision  65535\n");
+		printf("  3. In USB Loader GX, set each game's Game IOS to Custom, and\n");
+		printf("     Custom Game IOS to that slot.\n");
+	}
+	printf("\n  Press any button.\n");
+	wait_button();
+}
 
 static const char *ra_status(long ra, long *game)
 {
@@ -280,10 +324,12 @@ int main(int argc, char **argv)
 		printf("  SD card: %s    USB drive: %s\n\n", g_have_sd ? "yes" : "none", g_usb_note);
 		printf("  A: hash new games (SD and USB)       +/Z: rehash them all\n");
 		printf("  B: hash the disc in the drive\n");
+		printf("  -/L: set up the cIOS (first time, or after an update)\n");
 		printf("  1/Y: sign in to RetroAchievements    2/X: check games with RA\n");
 		printf("  HOME/START: exit\n\n");
 		b = wait_button();
 		if (b & WPAD_BUTTON_HOME) break;
+		if (b & WPAD_BUTTON_MINUS) { setup_cios(); continue; }
 		if (b & WPAD_BUTTON_1) { hasher_login(); continue; }
 		if (b & WPAD_BUTTON_2) { check_games(); continue; }
 		if (b & WPAD_BUTTON_B) { hash_disc(); continue; }
@@ -315,6 +361,7 @@ static void save_all(int changed)
 	s32 r;
 	save_copy();
 	write_code_files();
+	hasher_save_authorities();
 	if (changed) {
 		r = save_nand();
 		if (r) printf("  Couldn't save to NAND (%d).\n", (int)r);

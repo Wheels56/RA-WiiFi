@@ -13,7 +13,7 @@ USB port. It comes in two versions:
 
 > **Before you try it**
 >
-> - **It's a prototype, tested on one Wii.** Expect bugs, and possibly freezes.
+> - **It's a prototype, tested on one Wii.** Expect bugs.
 > - **It installs a custom IOS (cIOS).** Installing one writes to the Wii's internal memory, and
 >   that always carries some risk. Make a NAND backup with BootMii first, and use an empty slot.
 > - **Casual mode only.** RA-WiiFi isn't approved by RetroAchievements for hardcore. It never sends
@@ -39,28 +39,46 @@ Reports for anything marked "not tested" are very welcome; see [Reporting](#repo
 
 ### What you need
 
-- A Wii with the Homebrew Channel, the [d2x cIOS Installer](https://github.com/davebaol/d2x-cios)
-  (v11 beta3) and USB Loader GX.
+- A Wii with the Homebrew Channel, BootMii (for the backup) and USB Loader GX.
 - Your own Wii games: on disc, or your own copies on the SD card or a USB drive.
 - A Wi-Fi connection set up in the Wii's settings.
 - A RetroAchievements account.
-- A PC with Python 3.11+, once, to add the cIOS to the installer.
 
 ### Set up
 
-1. From the [latest release](../../releases/latest), unzip `RA-WiiFi_Hasher` onto the SD card (it
-   adds `apps/rawifi_hasher`).
-2. [Install the cIOS](#install-the-cios) with the `RAWIFI.app` from `RAWIFI_WiiOnly`.
-3. Run **RA-WiiFi Hasher** from the Homebrew Channel:
+1. **Back up.** Make a NAND backup with BootMii if you don't have one.
+2. **Copy the files.** Unzip both of these onto the SD card, so their `apps` folders merge with the
+   card's:
+   - [`d2x-v11-beta3.zip`](https://github.com/wiidev/d2x-cios/releases/tag/d2x-v11-beta3), the d2x cIOS
+     Installer. Skip it if you already have the v11 beta3 one in `apps/d2x-cios-installer`;
+   - `RA-WiiFi_WiiOnly` from the [latest release](../../releases/latest).
+3. **Prepare the installer.** Run **RA-WiiFi Hasher** from the Homebrew Channel and press **-**. It adds
+   the RA-WiiFi cIOS to the d2x installer's list. Nothing is installed yet.
+4. **Install the cIOS.** Run the d2x cIOS Installer and choose:
+   - cIOS: `d2x-v11-beta3-ra`
+   - base: 56
+   - slot: an empty one, e.g. **246**. Don't overwrite the slots USB Loader GX uses (usually
+     248–251).
+   - revision: 65535
+5. **Sign in and add your games.** In RA-WiiFi Hasher again:
    - press **1** to sign in to RetroAchievements;
    - press **A** to hash the games on the SD card and USB drive, or put a disc in and press **B**;
    - press **2** to check which games RetroAchievements supports.
-4. In USB Loader GX, open the game's settings:
+6. **Set up each game.** In USB Loader GX, open the game's settings:
    - **Game IOS:** Custom, and **Custom Game IOS:** the slot you installed to;
    - **Ocarina:** On, and **Hook type:** VBI.
-5. Start the game from USB Loader GX.
+7. Start the game from USB Loader GX.
 
-New games only need another run of the hasher, not a reinstall.
+New games only need step 5's **A** or **B**, and step 6.
+
+### Updating
+
+Unzip the new release over the old one, then run RA-WiiFi Hasher and press **A**. If the release notes
+say the module changed, also do steps 3 and 4 again, with the same slot.
+
+If RetroAchievements ever changes who issues its website's security certificate, a new RA-WiiFi Hasher is
+enough: it saves the list of trusted certificate authorities on the Wii, and the module reads it from
+there.
 
 ### While you play
 
@@ -97,16 +115,16 @@ checked once per frame, and draws the icons. It doesn't change anything in the g
 
 ### What you need
 
-- The same Wii setup as above (no hasher app needed).
+- The same things as for the Wii-only version.
 - A Windows PC on **the same network** as the Wii. Guest networks usually block devices from
   seeing each other, so they won't work.
 
 ### Set up and play
 
-1. From the [latest release](../../releases/latest), unzip `RAWIFI_WiiPC`. Use the module and the app
-   from the same release: older ones don't match.
-2. [Install the cIOS](#install-the-cios) with its `RAWIFI.app`, and set the game's **Game IOS** as
-   above.
+1. Do steps 1 to 4 and 6 of the [Wii-only setup](#set-up), but with `RA-WiiFi_WiiPC` from the
+   [latest release](../../releases/latest). Its `apps` folder has this version's module.
+2. Copy `RA-WiiFi.exe` from the same zip to the PC. Always use the module and the app from the same
+   release: older ones don't match.
 3. Double-click `RA-WiiFi.exe`. The first time, it asks you to sign in to RetroAchievements.
 4. Start the game from USB Loader GX. The disc-slot light shows the module's progress:
    1. **on, and stays on:** the module is running and waiting for the game;
@@ -124,27 +142,12 @@ the icons yet.
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
 `hash FILE.iso` and `run --ip ADDRESS`.
 
-## Install the cIOS
+## Undo it
 
-1. Make a NAND backup with BootMii, and back up the SD card's `apps\d2x-cios-installer` folder.
-2. Download this repo (**Code**, **Download ZIP**) and unzip it. Put the `RAWIFI.app` you want into a
-   `release\` folder inside it.
-3. Add the RA-WiiFi cIOS to the installer. From the repo's folder, with the SD card in the PC (`D:`
-   here):
-   ```
-   python installer\make_installer.py D:\apps\d2x-cios-installer\ciosmaps.xml D:\apps\d2x-cios-installer\d2x-v11-beta3
-   ```
-   Copy the result, `release\sd_card\apps\d2x-cios-installer\`, onto the SD card. Its
-   `ciosmaps.xml` is yours plus one new group, `d2x-v11-beta3-ra`; your other groups are kept as
-   they were.
-4. On the Wii, run the d2x cIOS Installer and install:
-   - cIOS: `d2x-v11-beta3-ra`
-   - revision: 65535
-   - base: 56
-   - slot: an empty one, e.g. **246**. Don't overwrite the slots USB Loader GX uses (usually
-     248–251).
-
-To stop using it, set the game's **Game IOS** back. Your other cIOS slots aren't changed.
+- **Stop using it:** set the game's **Game IOS** back in USB Loader GX. Your other cIOS slots aren't
+  changed.
+- **Restore the d2x installer's list:** the original is next to it, in
+  `apps/d2x-cios-installer/ciosmaps-before-rawifi.xml`.
 
 ## Known issues
 
@@ -152,8 +155,6 @@ To stop using it, set the game's **Game IOS** back. Your other cIOS slots aren't
   reconnect by themselves. With the Wii-only version an unlock can show up on the site late; it's
   kept in memory until it's sent, so don't turn the Wii off right after one if you've had trouble.
   With the Wii + PC version, a long drop can miss achievements.
-- **Black screens and freezes** have happened a few times. The cause isn't confirmed. Hold the power
-  button to turn the Wii off.
 - **Missed frames:** in Mario Kart Wii, the biggest set tried, the Wii-only version missed about 4
   frames in 110 seconds. An achievement that needs one exact frame could be missed.
 - **Rich presence:** if a game's script is too big for the Wii, the profile shows "On Real Hardware!".
@@ -184,7 +185,8 @@ RA-WiiFi has no servers, ads or analytics, and nothing is sent to its author.
 - **Sent to RetroAchievements**, over HTTPS: your username and password once when you sign in, then a
   login token; game hashes; unlocks; and what you're playing.
 - **Kept on your devices:** your username and the login token, never the password. Wii-only:
-  `/shared2/rawifi.usr` on the Wii's NAND. Wii + PC: `%APPDATA%\RA-WiiFi\settings.json`, with logs next
+  `/shared2/rawifi.usr` on the Wii's NAND, next to the game list (`rawifi.txt`) and the trusted
+  certificate authorities (`rawifi.ca`). Wii + PC: `%APPDATA%\RA-WiiFi\settings.json`, with logs next
   to it. They aren't encrypted. Delete the files to remove them.
 - **On your home network:** the Wii + PC version sends game memory to the PC unencrypted. The Wii-only
   module answers status requests on UDP port 47830 with technical details such as the game and the
@@ -227,7 +229,8 @@ python wii_module\build.py               # -> release\RAWIFI.app (needs arm-none
 python wii_module\wiionly\build_wo.py --public   # -> release\wii_only_public\RAWIFI.app (Wii-only module)
 bash wii_popup/build.sh                  # (in WSL/Linux, devkitPPC) -> the code file: frame counter and icons
 bash wii_hasher/build.sh                 # (in WSL/Linux, devkitPPC) -> release/sd_card/apps/rawifi_hasher
-python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>
+python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>   # the hasher app's cIOS setup, on a PC
+python wii_module\wiionly\make_ca_list.py ...   # -> ca_list.h, the trusted certificate authorities (see the file)
 python pc_app\native\build_dll.py        # -> pc_app\wiira_rc.dll (Visual Studio + clang-cl)
 python pc_app\tests\test_sim.py          # simulated Wii + fake RetroAchievements server
 python -m PyInstaller --onefile --console --name RA-WiiFi --add-binary "pc_app\wiira_rc.dll;." --distpath release pc_app\wiira.py

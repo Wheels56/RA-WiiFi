@@ -566,15 +566,17 @@ static s32 open_nand(const char *path)
 	return fd >= 0 ? fd : os_open(path, 1);
 }
 
+static char g_nand_buf[512] ALIGNED32;      /* for reading NAND files (frame thread only) */
+
 static s32 nand_lookup(const u8 *id, u32 ver)
 {
-	static char buf[512] ALIGNED32;
+	char *const buf = g_nand_buf;
 	static char line[64];
 	u32 ll = 0, i;
 	s32 fd, n, found = 0;
 	fd = open_nand(nand_path);
 	if (fd < 0) return fd;
-	while (!found && (n = os_read(fd, buf, sizeof buf)) > 0) {
+	while (!found && (n = os_read(fd, buf, sizeof g_nand_buf)) > 0) {
 		for (i = 0; i < (u32)n && !found; i++) {
 			if (buf[i] == '\n') { found = nand_line(line, ll, id, ver); ll = 0; }
 			else if (ll < sizeof line - 1) line[ll++] = buf[i];
@@ -615,6 +617,30 @@ static s32 read_account(void)
 	if (k == 3) { const char *d = f[2]; while (*d >= '0' && *d <= '9') g_acct_days = g_acct_days * 10 + (u32)(*d++ - '0'); }
 	memset(buf, 0, sizeof buf);
 	return 1;
+}
+
+/* The certificate authorities the hasher app saves (ca_list.h), so a change on
+ * RetroAchievements' side needs a new hasher app, not a new cIOS. Without a good
+ * file only the built-in one is trusted. */
+static const char ca_path[] ALIGNED32 = "/shared2/rawifi.ca";
+#define CA_FILE_MAX 4096u
+static s32 g_ca_state;          /* authorities trusted, 0 bad file, <0 open error */
+
+static s32 read_authorities(void)
+{
+	u8 *list = wo_malloc(RA_ANCHORS_SIZE + CA_FILE_MAX);
+	u32 len = 0;
+	s32 fd, n;
+	if (!list) return 0;
+	if ((fd = open_nand(ca_path)) < 0) { wo_free(list); return fd; }
+	while ((n = os_read(fd, g_nand_buf, sizeof g_nand_buf)) > 0 && len + (u32)n <= CA_FILE_MAX) {
+		memcpy(list + RA_ANCHORS_SIZE + len, g_nand_buf, (u32)n);
+		len += (u32)n;
+	}
+	os_close(fd);
+	n = n ? 0 : (s32)ra_https_set_anchors(list + RA_ANCHORS_SIZE, len, list);
+	if (!n) wo_free(list);
+	return n;
 }
 
 static u32 read_disc_version(void)
@@ -678,6 +704,7 @@ static u32 frame_thread(void *arg)
 	}
 	g_step = "running rcheevos";
 	g_acct_state = read_account();
+	g_ca_state = read_authorities();
 	if (g_acct_state == 1) g_acct_from = "NAND (hasher app)";
 	else if (WO_USER[0]) g_acct_from = "built-in";
 	if (g_acct_state == 1) wo_core_start(g_acct_user, g_acct_token, g_hash);
@@ -976,6 +1003,7 @@ static void build_report(void)
 	o = put(o, "\naccount: "); o = put(o, g_acct_from);
 	if (g_acct_state == 1) { o = put(o, " days "); o = put_u(o, g_acct_days); }
 	else if (g_acct_state < 0) { o = put(o, " (NAND error -"); o = put_u(o, (u32)-g_acct_state); o = put(o, ")"); }
+	if (g_ca_state > 0) { o = put(o, " authorities "); o = put_u(o, (u32)g_ca_state); }
 	o = put(o, "\nwii_ip: "); o = put_ip(o, g_ip);
 	o = put(o, "  ra_ip: "); o = put_ip(o, r_ra_ip);
 	o = put(o, " dns_ms "); o = put_u(o, r_dns_ms); o = put(o, " dns_err "); o = put_s(o, r_dns_err);

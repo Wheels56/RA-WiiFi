@@ -14,9 +14,11 @@
 #include <errno.h>
 #include <unistd.h>
 #include "ra_https.h"
+#include "ca_list.h"
 #include "login.h"
 
 #define USER_PATH "/shared2/rawifi.usr"
+#define CA_PATH   "/shared2/rawifi.ca"
 
 u32 hasher_buttons(void);
 
@@ -144,6 +146,26 @@ int hasher_signed_in(char *user, int cap)
 	return 1;
 }
 
+/* The certificate authorities the module trusts (ca_list.h). Written only when it changed. */
+int hasher_save_authorities(void)
+{
+	static u8 t[4096] __attribute__((aligned(32)));
+	s32 fd, r;
+	if ((fd = ISFS_Open(CA_PATH, ISFS_OPEN_READ)) >= 0) {
+		r = ISFS_Read(fd, t, sizeof t);
+		ISFS_Close(fd);
+		if (r == (s32)sizeof ca_list && !memcmp(t, ca_list, sizeof ca_list)) return 0;
+	}
+	memcpy(t, ca_list, sizeof ca_list);
+	ISFS_Delete(CA_PATH);
+	r = ISFS_CreateFile(CA_PATH, 0, ISFS_OPEN_RW, ISFS_OPEN_RW, ISFS_OPEN_READ);
+	if (r < 0) return r;
+	if ((fd = ISFS_Open(CA_PATH, ISFS_OPEN_WRITE)) < 0) return fd;
+	r = ISFS_Write(fd, t, sizeof ca_list);
+	ISFS_Close(fd);
+	return r == (s32)sizeof ca_list ? 0 : -1;
+}
+
 static void *g_tls;
 static int g_net_up;
 static struct in_addr g_ra_ip;
@@ -191,7 +213,11 @@ static int ra_request(const char *post)
 		net_close(s);
 		return -1;
 	}
-	if (!g_tls) g_tls = calloc(1, ra_https_ctx_size());
+	if (!g_tls) {
+		static u64 anchors[RA_ANCHORS_SIZE / 8];
+		if (!(g_tls = calloc(1, ra_https_ctx_size()))) { net_close(s); return -1; }
+		ra_https_set_anchors(ca_list, sizeof ca_list, anchors);
+	}
 	io.read = s_read; io.write = s_write; io.ctx = &s;
 	g_blen = 0; g_body[0] = 0;
 	r = ra_https_post(g_tls, &io, "retroachievements.org", "/dorequest.php", "RA-WiiFi-Hasher/1.2.0",
@@ -218,7 +244,7 @@ long hasher_gameid(const char *hash)
 
 void hasher_login(void)
 {
-	static char user[64], pass[128], post[512], eu[200], ep[400], token[64];
+	static char user[64], pass[128], post[640], eu[200], ep[400], token[64];
 	ra_https_result res;
 	s32 r = -1;
 	u32 days;
@@ -244,6 +270,7 @@ void hasher_login(void)
 	}
 	json_str(g_body, "User", user, sizeof user);          /* RA's spelling of the name */
 	r = save_user(user, token, days);
+	hasher_save_authorities();                            /* (without it, the module has the built-in one) */
 	memset(token, 0, sizeof token);
 	if (r) printf("  Signed in, but couldn't save to NAND (%d).\n", (int)r);
 	else printf("  Signed in as %s. Saved to NAND (%s).\n", user, USER_PATH);

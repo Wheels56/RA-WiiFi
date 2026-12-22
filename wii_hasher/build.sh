@@ -9,7 +9,7 @@ mkdir -p "$HERE/build" "$OUT"
 CC=$DKP/devkitPPC/bin/powerpc-eabi-gcc
 FL=(-O2 -Wall -mrvl -mcpu=750 -meabi -mhard-float -DGEKKO "-I$DKP/libogc/include" "-I$RH")
 OBJ=()
-for f in main drives image ntfs_ro parts; do
+for f in main drives image ntfs_ro parts setup ciosmap; do
   $CC "${FL[@]}" $X -c "$HERE/source/$f.c" -o "$HERE/build/$f.o"; OBJ+=("$HERE/build/$f.o")
 done
 $CC "${FL[@]}" -Wno-all -c "$RH/md5.c" -o "$HERE/build/md5.o"
@@ -28,4 +28,6 @@ $CC "${FL[@]}" "-I$WO" -c "$HERE/source/login.c" -o "$HERE/build/login.o"
 $CC -mrvl -mcpu=750 -meabi -mhard-float -Wl,--gc-sections "${OBJ[@]}" "$HERE/build/md5.o" "$HERE/build/login.o" "$HERE/build/ra_https.o" "$HERE/build/wo_inflate.o" "$HERE"/build/bear/*.o "-L$DKP/libogc/lib/wii" -lfat -lwiiuse -lbte -logc -lm -o "$HERE/build/hasher.elf"
 $DKP/tools/bin/elf2dol "$HERE/build/hasher.elf" "$OUT/boot.dol"
 cp "$HERE/meta.xml" "$OUT/meta.xml"
+# the Wii-only module, for the app's cIOS setup (build_wo.py --public first)
+cp "$HERE/../release/wii_only_public/RAWIFI.app" "$OUT/RAWIFI.app"
 ls -l "$OUT"

@@ -33,6 +33,13 @@ void ra_https_set_gzip_window(unsigned char *window);
  * requests, to resume it. */
 uint32_t ra_https_ctx_size(void);
 
+/* More certificate authorities to trust besides the built-in one: a list as in
+ * ca_list.h. list and mem (RA_ANCHORS_SIZE bytes, 8-byte aligned) must stay.
+ * Returns how many are trusted now, 0 = bad list, nothing changed. */
+#define RA_MAX_ANCHORS  24
+#define RA_ANCHORS_SIZE (RA_MAX_ANCHORS * 8 * sizeof(void *))
+uint32_t ra_https_set_anchors(const unsigned char *list, size_t len, void *mem);
+
 /* One HTTPS POST (HTTP/1.0, so the reply is never chunked). days/secs: today
  * for the certificate check (BearSSL day count = days since 1 Jan year 0).
  * Returns 0 when a complete reply was read, negative on failure. */
