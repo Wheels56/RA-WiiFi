@@ -194,7 +194,7 @@ static int ra_request(const char *post)
 	if (!g_tls) g_tls = calloc(1, ra_https_ctx_size());
 	io.read = s_read; io.write = s_write; io.ctx = &s;
 	g_blen = 0; g_body[0] = 0;
-	r = ra_https_post(g_tls, &io, "retroachievements.org", "/dorequest.php", "RA-WiiFi-Hasher/1.1.0",
+	r = ra_https_post(g_tls, &io, "retroachievements.org", "/dorequest.php", "RA-WiiFi-Hasher/1.2.0",
 	                  "application/x-www-form-urlencoded", post, seed, sizeof seed, g_days, secs, sink, 0, &g_res);
 	net_close(s);
 	if (r < 0) {

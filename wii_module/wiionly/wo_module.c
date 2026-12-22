@@ -549,13 +549,30 @@ static int nand_line(const char *l, u32 n, const u8 *id, u32 ver)
 	return 1;
 }
 
+/* Open one of the hasher's files on the Wii's own NAND. With "full" NAND
+ * emulation (USB games can have it) d2x sends "/..." to the USB drive, where these
+ * files aren't; "#..." is its name for the real NAND, for threads with that right.
+ * Another cIOS has no such name: then the plain path. */
+static s32 open_nand(const char *path)
+{
+	static char real[32] ALIGNED32;
+	s32 fd;
+	u32 i;
+	Swi_MLoad(36, (u32)os_get_thread_id(), 1, 0);      /* TID_RIGHTS_FORCE_REAL_NAND */
+	for (i = 0; path[i] && i < sizeof real - 1; i++) real[i] = path[i];
+	real[i] = 0;
+	real[0] = '#';
+	fd = os_open(real, 1);
+	return fd >= 0 ? fd : os_open(path, 1);
+}
+
 static s32 nand_lookup(const u8 *id, u32 ver)
 {
 	static char buf[512] ALIGNED32;
 	static char line[64];
 	u32 ll = 0, i;
 	s32 fd, n, found = 0;
-	fd = os_open(nand_path, 1);
+	fd = open_nand(nand_path);
 	if (fd < 0) return fd;
 	while (!found && (n = os_read(fd, buf, sizeof buf)) > 0) {
 		for (i = 0; i < (u32)n && !found; i++) {
@@ -580,7 +597,7 @@ static s32 read_account(void)
 	static char buf[256] ALIGNED32;
 	char *p = buf, *f[3];
 	s32 fd, n, k = 0;
-	fd = os_open(user_path, 1);
+	fd = open_nand(user_path);
 	if (fd < 0) return fd;
 	n = os_read(fd, buf, sizeof buf - 1);
 	os_close(fd);
@@ -957,7 +974,7 @@ static void build_report(void)
 	o = put(o, ")");
 	o = put(o, " hash "); o = put(o, g_hash ? g_hash : "-");
 	o = put(o, "\naccount: "); o = put(o, g_acct_from);
-	if (g_acct_state == 1) { o = put(o, " user "); o = put(o, g_acct_user); o = put(o, " days "); o = put_u(o, g_acct_days); }
+	if (g_acct_state == 1) { o = put(o, " days "); o = put_u(o, g_acct_days); }
 	else if (g_acct_state < 0) { o = put(o, " (NAND error -"); o = put_u(o, (u32)-g_acct_state); o = put(o, ")"); }
 	o = put(o, "\nwii_ip: "); o = put_ip(o, g_ip);
 	o = put(o, "  ra_ip: "); o = put_ip(o, r_ra_ip);

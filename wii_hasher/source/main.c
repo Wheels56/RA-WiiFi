@@ -1,21 +1,21 @@
 /* RA-WiiFi game hasher (Homebrew Channel app).
  *
- * Finds the games on the SD card (sd:/wbfs/ as USB Loader GX keeps them:
- * .wbfs, split .wbf1..., or .iso), works out each one's RetroAchievements hash
- * the way rcheevos does, and saves "ID version hash" lines where the RA-WiiFi
- * cIOS module reads them: /shared2/rawifi.txt on the Wii's NAND (plus a copy at
- * sd:/rawifi/games.txt). Games already in the table are skipped unless you ask
- * for a full rehash. Game files are only read.
+ * Finds the games USB Loader GX can start: /wbfs on the SD card and on a USB
+ * drive (FAT32 or NTFS; .wbfs, split .wbf1..., or .iso), WBFS partitions, and the
+ * disc in the drive. It works out each one's RetroAchievements hash the way
+ * rcheevos does, and saves "ID version hash" lines where the RA-WiiFi cIOS module
+ * reads them: /shared2/rawifi.txt on the Wii's NAND (plus a copy at
+ * /rawifi/games.txt on the SD card). Games already in the table are skipped unless
+ * you ask for a full rehash. Game files and discs are only read.
  *
  * It also writes RA-WiiFi's Gecko code (wii_popup) for each game in the table to
- * sd:/codes/<ID>.gct (USB Loader GX: Ocarina on, hook type VBI): the frame counter
+ * /codes/<ID>.gct (USB Loader GX: Ocarina on, hook type VBI): the frame counter
  * that lets the module check achievements once per game frame, and the on-screen
- * icons (loading, ready, unlocked). RA-WiiFi's own older files are replaced; a
- * .gct that holds other codes is left alone. */
+ * icons (loading, ready, unlocked). It goes on the SD card, and on the USB drive
+ * when USB Loader GX is installed there. RA-WiiFi's own older files are replaced;
+ * a .gct that holds other codes is left alone. */
 #include <gccore.h>
 #include <wiiuse/wpad.h>
-#include <fat.h>
-#include <dirent.h>
 #include <errno.h>
 #include <malloc.h>
 #include <stdint.h>
@@ -24,13 +24,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "md5.h"
+#include "drives.h"
 #include "login.h"
 #include "../../wii_popup/popup_gct.h"   /* the code file, as words (big-endian like the Wii) */
 
 #define NAND_PATH "/shared2/rawifi.txt"
-#define SD_DIR    "sd:/rawifi"
-#define SD_PATH   "sd:/rawifi/games.txt"
 #define MAX_GAMES 512
 
 static void *xfb;
@@ -39,144 +37,6 @@ static GXRModeObj *rmode;
 typedef struct { char id[7]; unsigned ver; char hash[33]; long ra; } entry;   /* ra: RA game ID with RA's flags, 0 = not checked */
 static entry g_tab[MAX_GAMES];
 static int g_n;
-
-/* ---- reading a disc image: WBFS (maybe split) or ISO ---- */
-typedef struct {
-	FILE *f[10];
-	int nf;
-	uint64_t split;          /* size of each split piece */
-	int wbfs;
-	uint32_t sec_s;          /* log2 of the WBFS block size */
-	uint16_t *wlba;
-	uint32_t nblk;
-} disc;
-
-static int raw_read(disc *d, uint64_t off, void *buf, uint32_t n)
-{
-	uint8_t *b = buf;
-	while (n) {
-		int i = d->split ? (int)(off / d->split) : 0;
-		uint64_t o = d->split ? off % d->split : off;
-		uint32_t k = n;
-		if (d->split && o + k > d->split) k = (uint32_t)(d->split - o);
-		if (i >= d->nf) return -1;
-		if (fseeko(d->f[i], (off_t)o, SEEK_SET)) return -1;
-		if (fread(b, 1, k, d->f[i]) != k) return -1;
-		b += k; off += k; n -= k;
-	}
-	return 0;
-}
-
-static int disc_read(disc *d, uint64_t off, void *buf, uint32_t n)
-{
-	uint8_t *b = buf;
-	if (!d->wbfs) return raw_read(d, off, buf, n);
-	while (n) {
-		uint64_t bs = 1ull << d->sec_s;
-		uint32_t blk = (uint32_t)(off >> d->sec_s), o = (uint32_t)(off & (bs - 1));
-		uint32_t k = n, w;
-		if (o + k > bs) k = (uint32_t)(bs - o);
-		w = blk < d->nblk ? d->wlba[blk] : 0;
-		if (w) { if (raw_read(d, ((uint64_t)w << d->sec_s) + o, b, k)) return -1; }
-		else memset(b, 0, k);
-		b += k; off += k; n -= k;
-	}
-	return 0;
-}
-
-static void disc_close(disc *d)
-{
-	int i;
-	for (i = 0; i < d->nf; i++) fclose(d->f[i]);
-	free(d->wlba);
-	memset(d, 0, sizeof *d);
-}
-
-static int disc_open(disc *d, const char *path)
-{
-	char p[300];
-	size_t L = strlen(path);
-	uint8_t h[12];
-	memset(d, 0, sizeof *d);
-	d->f[0] = fopen(path, "rb");
-	if (!d->f[0]) return -1;
-	d->nf = 1;
-	if (L > 5 && !strcasecmp(path + L - 5, ".wbfs")) {
-		struct stat st;
-		int k;
-		d->wbfs = 1;
-		if (stat(path, &st)) return -1;
-		d->split = (uint64_t)st.st_size;
-		for (k = 1; k < 10; k++) {                /* .wbf1, .wbf2 ... */
-			snprintf(p, sizeof p, "%.*s%d", (int)(L - 1), path, k);
-			if (!(d->f[k] = fopen(p, "rb"))) break;
-			d->nf++;
-		}
-		if (fread(h, 1, 12, d->f[0]) != 12 || memcmp(h, "WBFS", 4)) return -1;
-		d->sec_s = h[9];
-		if (d->sec_s < 15 || d->sec_s > 30) return -1;
-		d->nblk = (143432u * 2u) >> (d->sec_s - 15);
-		d->wlba = malloc(d->nblk * 2);
-		if (!d->wlba) return -1;
-		if (fseeko(d->f[0], (off_t)(1u << h[8]) + 0x100, SEEK_SET)) return -1;
-		if (fread(d->wlba, 2, d->nblk, d->f[0]) != d->nblk) return -1;   /* big-endian = native */
-	}
-	return 0;
-}
-
-static uint32_t be32(const uint8_t *b) { return (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]; }
-
-/* rcheevos rc_hash_wii_disc, encrypted discs. As there, each partition's data
- * clusters are read at its data offset from the start of the disc (not from
- * the partition): RA's hashes depend on that. */
-static int ra_hash(disc *d, char out[33], void (*progress)(int))
-{
-	static uint8_t buf[0x7C00] __attribute__((aligned(32)));
-	uint8_t q[32], dg[16];
-	uint32_t parts[64][2], np = 0, j, i, n;
-	md5_state_t m;
-	if (disc_read(d, 0x61, q, 1)) return -1;
-	if (q[0] != 0) return -2;                      /* decrypted image: not handled */
-	md5_init(&m);
-	if (disc_read(d, 0, buf, 0x80)) return -1;
-	md5_append(&m, buf, 0x80);
-	if (disc_read(d, 0x4E000, q, 4)) return -1;
-	md5_append(&m, q, 4);
-	if (disc_read(d, 0x40000, q, 32)) return -1;
-	for (j = 0; j < 8; j += 2) {
-		uint32_t cnt = be32(q + j * 4);
-		uint64_t tab = (uint64_t)be32(q + j * 4 + 4) << 2;
-		for (i = 0; i < cnt && np < 64; i++, np++) {
-			uint8_t e[8];
-			if (disc_read(d, tab + i * 8, e, 8)) return -1;
-			parts[np][0] = be32(e); parts[np][1] = be32(e + 4);
-		}
-	}
-	if (!np) return -3;
-	for (j = 0; j < np; j++) {
-		uint64_t po = (uint64_t)parts[j][0] << 2, doff, dsize;
-		uint32_t tsz;
-		uint8_t e[8];
-		if (parts[j][1] == 1) continue;           /* update partition */
-		if (disc_read(d, po + 0x2A4, e, 8)) return -1;
-		tsz = be32(e);
-		if (tsz > 0x7C00) tsz = 0x7C00;
-		if (disc_read(d, po + ((uint64_t)be32(e + 4) << 2), buf, tsz)) return -1;
-		md5_append(&m, buf, tsz);
-		if (disc_read(d, po + 0x2B8, e, 8)) return -1;
-		doff = (uint64_t)be32(e) << 2;
-		dsize = (uint64_t)be32(e + 4) << 2;
-		n = dsize / 0x8000 > 1024 ? 1024 : (uint32_t)(dsize / 0x8000);
-		for (i = 0; i < n; i++) {
-			if (disc_read(d, doff + (uint64_t)i * 0x8000 + 0x400, buf, 0x7C00)) return -1;
-			md5_append(&m, buf, 0x7C00);
-			if ((i & 63) == 0) progress(i * 100 / n);
-		}
-	}
-	md5_finish(&m, dg);
-	for (i = 0; i < 16; i++) sprintf(out + i * 2, "%02x", dg[i]);
-	return 0;
-}
 
 /* ---- the table ---- */
 static entry *find(const char *id, unsigned ver)
@@ -234,8 +94,7 @@ static s32 save_nand(void)
 	return r == len ? 0 : (r < 0 ? r : -1);
 }
 
-/* ---- code files (sd:/codes/<ID>.gct): frame counter + icons ---- */
-#define CODES_DIR "sd:/codes"
+/* ---- code files (/codes/<ID>.gct): frame counter + icons ---- */
 /* the first version's file: the frame counter alone */
 static const u32 g_old_gct[] = {
 	0x00D0C0DE, 0x00D0C0DE, 0xC0000000, 0x00000003, 0x3D60C000, 0x818B2FF8,
@@ -256,20 +115,21 @@ static int is_our_gct(const u32 *w, u32 bytes)
 }
 
 /* 0 written, 1 already there, 2 kept (other codes in it), -1 error */
-static int write_code_file(const char *id)
+static int write_code_file(const char *root, const char *id)
 {
 	static u32 old[0xD58 / 4 + 1];         /* (the loader's space for codes, and a bit) */
-	char path[32];
+	char dir[16], path[32];
 	FILE *f;
 	size_t n;
-	snprintf(path, sizeof path, CODES_DIR "/%s.gct", id);
+	snprintf(dir, sizeof dir, "%.5s/codes", root);
+	snprintf(path, sizeof path, "%s/%.6s.gct", dir, id);
 	if ((f = fopen(path, "rb"))) {
 		n = fread(old, 1, sizeof old, f);
 		fclose(f);
 		if (n == sizeof popup_gct && !memcmp(old, popup_gct, n)) return 1;
 		if (n > 0 && !is_our_gct(old, n)) return 2;   /* someone's own codes: not ours to replace */
 	}
-	mkdir(CODES_DIR, 0777);
+	mkdir(dir, 0777);
 	if (!(f = fopen(path, "wb"))) return -1;
 	n = fwrite(popup_gct, 1, sizeof popup_gct, f);
 	if (fclose(f)) return -1;
@@ -278,26 +138,38 @@ static int write_code_file(const char *id)
 
 static void write_code_files(void)
 {
-	int i, made = 0, had = 0, kept = 0, bad = 0;
-	for (i = 0; i < g_n; i++) {
-		int r = write_code_file(g_tab[i].id);
-		if (r == 0) made++;
-		else if (r == 1) had++;
-		else if (r == 2) { kept++; printf("  %s.gct has other codes: left as it is (no icons; hardcore stays off).\n", g_tab[i].id); }
-		else bad++;
+	const char *root;
+	int k, i;
+	for (k = 0; (root = drives_save_root(k)); k++) {
+		int made = 0, had = 0, kept = 0, bad = 0;
+		for (i = 0; i < g_n; i++) {
+			int r = write_code_file(root, g_tab[i].id);
+			if (r == 0) made++;
+			else if (r == 1) had++;
+			else if (r == 2) { kept++; printf("  %s.gct has other codes: left as it is (no icons; hardcore stays off).\n", g_tab[i].id); }
+			else bad++;
+		}
+		printf("  Codes in %s/codes: %d written, %d already there", root, made, had);
+		if (kept) printf(", %d left alone", kept);
+		if (bad) printf(", %d couldn't be written", bad);
+		printf(".\n");
 	}
-	printf("  Frame-lock and icon codes in %s: %d written, %d already there", CODES_DIR, made, had);
-	if (kept) printf(", %d left alone", kept);
-	if (bad) printf(", %d couldn't be written", bad);
-	printf(".\n  (USB Loader GX: turn Ocarina on, hook type VBI.)\n");
+	if (k) printf("  (USB Loader GX: turn Ocarina on, hook type VBI.)\n");
+	else printf("  No SD card or FAT32 drive to put the code files on.\n");
 }
 
-static void save_sd(void)
+/* the copy of the table people can read */
+static void save_copy(void)
 {
 	static char t[MAX_GAMES * 64 + 32];
+	const char *root = drives_save_root(0);
+	char p[32];
 	FILE *f;
-	mkdir(SD_DIR, 0777);
-	if (!(f = fopen(SD_PATH, "wb"))) return;
+	if (!root) return;
+	snprintf(p, sizeof p, "%.5s/rawifi", root);
+	mkdir(p, 0777);
+	snprintf(p, sizeof p, "%.5s/rawifi/games.txt", root);
+	if (!(f = fopen(p, "wb"))) return;
 	fwrite(t, 1, table_text(t, sizeof t), f);
 	fclose(f);
 }
@@ -328,37 +200,20 @@ u32 hasher_buttons(void)
 static u32 wait_button(void)
 {
 	u32 b;
+#ifdef TEST_DRIVE_ON_SD
+	static const u32 press[] = { WPAD_BUTTON_A, 1, WPAD_BUTTON_B, 1, WPAD_BUTTON_PLUS, 1 };   /* (test/: no one at the buttons) */
+	static u32 k;
+	char p[32];
+	FILE *f;
+	snprintf(p, sizeof p, "usb1:/shot%u.bin", (unsigned)k & 15);
+	if ((f = fopen(p, "wb"))) { fwrite(xfb, 1, 640 * 480 * 2, f); fclose(f); }
+	if (k < sizeof press / sizeof press[0]) return press[k++];
+#endif
 	while (!(b = hasher_buttons())) VIDEO_WaitVSync();
 	return b;
 }
 
-/* list of game image paths under sd:/wbfs (one level of folders, as USB Loader GX makes) */
-static char g_paths[MAX_GAMES][256];
-static int g_np;
-
-static int is_image(const char *n)
-{
-	size_t L = strlen(n);
-	return L > 5 && (!strcasecmp(n + L - 5, ".wbfs") || !strcasecmp(n + L - 4, ".iso"));
-}
-
-static void scan(const char *dir, int depth)
-{
-	DIR *dp = opendir(dir);
-	struct dirent *de;
-	if (!dp) return;
-	while ((de = readdir(dp)) && g_np < MAX_GAMES) {
-		char p[256];
-		struct stat st;
-		if (de->d_name[0] == '.') continue;
-		snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
-		if (stat(p, &st)) continue;
-		if (S_ISDIR(st.st_mode)) { if (depth == 0) scan(p, 1); }
-		else if (is_image(de->d_name)) strcpy(g_paths[g_np++], p);
-	}
-	closedir(dp);
-}
-
+static void hash_disc(void);
 static void hash_games(int rehash);
 
 static const char *ra_status(long ra, long *game)
@@ -387,7 +242,7 @@ static void check_games(void)
 		if (g_tab[i].ra < 0) break;            /* network trouble: stop here */
 	}
 	printf("\n  %d of %d have achievements on RA.\n", ok, g_n);
-	save_sd();
+	save_copy();
 	if (save_nand()) printf("  (couldn't update the NAND table)\n");
 	printf("\n  Press any button.\n");
 	wait_button();
@@ -411,11 +266,8 @@ int main(int argc, char **argv)
 
 	printf("\x1b[2;0H");
 	printf("  RA-WiiFi game hasher\n\n");
-	if (!fatInitDefault()) {
-		printf("  Can't open the SD card. Press any button to exit.\n");
-		wait_button();
-		return 0;
-	}
+	printf("  Looking for the SD card and USB drives...\n");
+	drives_start();
 	ISFS_Initialize();
 	load_nand();
 	for (;;) {
@@ -425,66 +277,128 @@ int main(int argc, char **argv)
 		if (hasher_signed_in(who, sizeof who)) printf("  Signed in as %s.\n", who);
 		else printf("  Not signed in yet (press 1).\n");
 		printf("  %d games in the table.\n\n", g_n);
-		printf("  A: hash new games       +/Z: rehash everything\n");
+		printf("  SD card: %s    USB drive: %s\n\n", g_have_sd ? "yes" : "none", g_usb_note);
+		printf("  A: hash new games (SD and USB)       +/Z: rehash them all\n");
+		printf("  B: hash the disc in the drive\n");
 		printf("  1/Y: sign in to RetroAchievements    2/X: check games with RA\n");
 		printf("  HOME/START: exit\n\n");
 		b = wait_button();
 		if (b & WPAD_BUTTON_HOME) break;
 		if (b & WPAD_BUTTON_1) { hasher_login(); continue; }
 		if (b & WPAD_BUTTON_2) { check_games(); continue; }
+		if (b & WPAD_BUTTON_B) { hash_disc(); continue; }
 		if (b & (WPAD_BUTTON_A | WPAD_BUTTON_PLUS)) hash_games(!!(b & WPAD_BUTTON_PLUS));
 	}
 	ISFS_Deinitialize();
+	drives_stop();
 	return 0;
 }
 
-static void hash_games(int rehash)
+/* Put a game in the table, or give it its new hash. 1 = something changed, 0 = nothing new, -1 = full */
+static int put_game(const char *id, unsigned ver, const char *h)
 {
-	int i, added = 0, failed = 0;
-	s32 r;
-	if (rehash) g_n = 0;
-	g_np = 0;
-	printf("\x1b[2J\x1b[2;0H");
-	scan("sd:/wbfs", 0);
-	printf("  %d game files on the SD card.\n\n", g_np);
-	for (i = 0; i < g_np; i++) {
-		disc d;
-		uint8_t hd[8];
-		char id[7], h[33];
-		const char *name = strrchr(g_paths[i], '/');
-		name = name ? name + 1 : g_paths[i];
-		if (disc_open(&d, g_paths[i]) || disc_read(&d, 0, hd, 8)) {
-			printf("  %-40.40s can't read\n", name);
-			disc_close(&d);
-			failed++;
-			continue;
-		}
-		memcpy(id, hd, 6); id[6] = 0;
-		if (find(id, hd[7])) { disc_close(&d); continue; }
-		printf("  %s v%u  %-30.30s\n", id, hd[7], name);
-		r = ra_hash(&d, h, progress);
-		disc_close(&d);
-		if (r) { printf("\r      failed (%d)\n", (int)r); failed++; continue; }
-		printf("\r      %s\n", h);
-		if (g_n < MAX_GAMES) {
-			strcpy(g_tab[g_n].id, id);
-			g_tab[g_n].ver = hd[7];
-			strcpy(g_tab[g_n].hash, h);
-			g_tab[g_n].ra = 0;
-			g_n++;
-			added++;
-		}
+	entry *e = find(id, ver);
+	if (e && !strcmp(e->hash, h)) return 0;
+	if (!e) {
+		if (g_n >= MAX_GAMES) return -1;
+		e = &g_tab[g_n++];
+		strcpy(e->id, id);
+		e->ver = ver;
 	}
-	printf("\n  %d added, %d failed, %d in the table%s.\n", added, failed, g_n, rehash ? " (rehashed)" : "");
-	save_sd();
+	strcpy(e->hash, h);
+	e->ra = 0;
+	return 1;
+}
+
+static void save_all(int changed)
+{
+	s32 r;
+	save_copy();
 	write_code_files();
-	if (added || rehash) {
+	if (changed) {
 		r = save_nand();
-		if (r) printf("  Couldn't save to NAND (%d). The SD copy is at %s.\n", (int)r, SD_PATH);
-		else printf("  Saved to NAND (%s) and %s.\n", NAND_PATH, SD_PATH);
+		if (r) printf("  Couldn't save to NAND (%d).\n", (int)r);
+		else printf("  Saved to NAND (%s).\n", NAND_PATH);
 	} else {
 		printf("  Nothing new: NAND table left as it was.\n");
 	}
 	printf("\n  Press any button.\n");
 	wait_button();
+}
+
+/* A rehash only updates: games on a disc or a drive that isn't here stay in the table. */
+static void hash_games(int rehash)
+{
+	static game_file files[MAX_FILES];
+	static char done[MAX_GAMES];                   /* hashed in this run (the same game can be on SD and USB) */
+	int i, n, changed = 0, failed = 0, full = 0;
+	s32 r;
+	memset(done, 0, sizeof done);
+	printf("\x1b[2J\x1b[2;0H  Looking for games...\n");
+	drives_usb();
+	n = drives_games(files, MAX_FILES);
+	printf("  %d games found on the SD card and USB drive.\n\n", n);
+	for (i = 0; i < n; i++) {
+		image d;
+		entry *e;
+		uint8_t hd[8];
+		char id[7], h[33];
+		const char *name = strrchr(files[i].path, '/');
+		name = name ? name + 1 : files[i].path;
+		if (drives_open(&files[i], &d) || image_read(&d, 0, hd, 8)) {
+			printf("  %-40.40s can't read\n", name);
+			image_close(&d);
+			failed++;
+			continue;
+		}
+		memcpy(id, hd, 6); id[6] = 0;
+		e = find(id, hd[7]);
+		if (e && (!rehash || done[e - g_tab])) { image_close(&d); continue; }
+		printf("  %s v%u  %-30.30s\n", id, hd[7], name);
+		r = image_ra_hash(&d, h, progress);
+		image_close(&d);
+		if (r) { printf("\r      failed (%d)\n", (int)r); failed++; continue; }
+		printf("\r      %s\n", h);
+		r = put_game(id, hd[7], h);
+		if (r > 0) changed++;
+		if (r < 0) full = 1;
+		else done[find(id, hd[7]) - g_tab] = 1;
+	}
+	if (full) printf("  The table is full (%d games).\n", MAX_GAMES);
+	printf("\n  %d added or changed, %d failed, %d in the table.\n", changed, failed, g_n);
+	save_all(changed);
+}
+
+static void hash_disc(void)
+{
+	static const char *const why[] = { "", "the drive doesn't answer", "there's no disc in the drive",
+		"start this app from the Homebrew Channel to use the disc drive", "the drive can't read this disc", "this isn't a Wii game disc" };
+	image d;
+	uint8_t hd[0x60];
+	char id[7], h[33];
+	int r;
+	printf("\x1b[2J\x1b[2;0H  Starting the disc...\n");
+	r = disc_open(&d);
+	if (!r && image_read(&d, 0, hd, sizeof hd)) r = -4;
+	if (r) {
+		if (r != -3) disc_stop();
+		printf("\n  Can't hash it: %s.\n\n  Press any button.\n", why[-r]);
+		wait_button();
+		return;
+	}
+	memcpy(id, hd, 6); id[6] = 0;
+	hd[0x5F] = 0;
+	printf("\n  %s v%u  %.60s\n", id, hd[7], hd + 0x20);
+	r = image_ra_hash(&d, h, progress);
+	image_close(&d);
+	disc_stop();
+	if (r) {
+		printf("\r      failed (%d): is the disc clean?\n\n  Press any button.\n", r);
+		wait_button();
+		return;
+	}
+	printf("\r      %s\n\n", h);
+	r = put_game(id, hd[7], h);
+	if (r < 0) printf("  The table is full (%d games).\n", MAX_GAMES);
+	save_all(r > 0);
 }

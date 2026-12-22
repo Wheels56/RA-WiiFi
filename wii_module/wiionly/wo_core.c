@@ -46,7 +46,7 @@
 /* The Wii-only module's release version. RA tells tools apart by the
  * User-Agent, so bump this with every release. */
 #ifndef RA_WIIFI_VERSION
-#define RA_WIIFI_VERSION "1.1.0"
+#define RA_WIIFI_VERSION "1.2.0"
 #endif
 
 #ifndef WO_RP_MAX

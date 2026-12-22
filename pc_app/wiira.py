@@ -32,7 +32,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 UDP_PORT = 47830
 TCP_PORT = 47831
 HERE = Path(__file__).resolve().parent
