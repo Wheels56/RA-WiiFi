@@ -104,7 +104,9 @@ Wii so far; a game without the functions it needs just shows the trophy.
 - **Discs:** start them from USB Loader GX. The Wii's own Disc Channel doesn't use the RA-WiiFi
   cIOS, so achievements don't work from there.
 
-USB and disc support has been tested in Dolphin and with drive images, not yet on a Wii.
+USB and disc support has been tested in Dolphin and with drive images. On a Wii, hashing a disc has
+worked with one game so far. Version 1.2.1 can't do it ("the drive doesn't answer"); it's fixed for the
+next release. Unlocks in disc games, and USB drives, haven't been tested on a Wii yet.
 
 ### The code files
 

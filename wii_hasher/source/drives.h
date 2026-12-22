@@ -20,5 +20,6 @@ const char *drives_save_root(int i);
 /* the disc in the drive: 0 fine, -1 no answer from the drive, -2 no disc (or
  * the lid is open), -3 no access to the drive, -4 it can't read the disc, -5 not a Wii disc */
 int  disc_open(image *d);
+extern char g_disc_note[96];                 /* details after a failed disc_open */
 void disc_stop(void);                        /* let the disc stop spinning */
 #endif

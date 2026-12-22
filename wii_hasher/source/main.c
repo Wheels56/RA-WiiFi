@@ -424,12 +424,14 @@ static void hash_disc(void)
 	uint8_t hd[0x60];
 	char id[7], h[33];
 	int r;
-	printf("\x1b[2J\x1b[2;0H  Starting the disc...\n");
+	printf("\x1b[2J\x1b[2;0H  Starting the disc (this can take a while)...\n");
 	r = disc_open(&d);
 	if (!r && image_read(&d, 0, hd, sizeof hd)) r = -4;
 	if (r) {
 		if (r != -3) disc_stop();
-		printf("\n  Can't hash it: %s.\n\n  Press any button.\n", why[-r]);
+		printf("\n  Can't hash it: %s.\n", why[-r]);
+		if (g_disc_note[0]) printf("  (%s)\n", g_disc_note);
+		printf("\n  Press any button.\n");
 		wait_button();
 		return;
 	}
