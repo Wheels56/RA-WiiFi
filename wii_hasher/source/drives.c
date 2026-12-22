@@ -315,10 +315,16 @@ int drives_open(const game_file *g, image *d)
 #define DWIN 0x10000u
 static uint8_t *g_dbuf;
 static uint32_t g_dat, g_dn;
+char g_disc_note[96];                        /* where the last disc_open stopped, for reports */
 
 static int di_cmd(u32 cmd, u32 a, u32 b, void *dma, u32 n, u32 timeout_ms)
 {
 	u64 t0 = gettime();
+	while (DI[7] & 1) {                                  /* still on the last command: don't touch it */
+		if (ticks_to_millisecs(gettime() - t0) > timeout_ms) return -1;
+		usleep(100);
+	}
+	t0 = gettime();
 	if (dma) DCInvalidateRange(dma, n);
 	DI[0] = 0x54;                                        /* clear what's finished; no interrupts */
 	DI[1] = 0;
@@ -335,9 +341,26 @@ static int di_cmd(u32 cmd, u32 a, u32 b, void *dma, u32 n, u32 timeout_ms)
 	return DI[0] & 4 ? 1 : 0;                            /* 1 = the drive reports an error */
 }
 
-static u32 di_error(void)
+static u32 di_error_in(u32 timeout_ms)
 {
-	return di_cmd(0xE0000000, 0, 0, 0, 0, 2000) < 0 ? 0xFFFFFFFFu : DI[8];
+	return di_cmd(0xE0000000, 0, 0, 0, 0, timeout_ms) < 0 ? 0xFFFFFFFFu : DI[8];
+}
+static u32 di_error(void) { return di_error_in(5000); }
+
+static void di_reset(void)
+{
+	HW32(0x0D8000E0) &= ~0x10u;                          /* spin up after the reset */
+	HW32(0x0D800194) &= ~0x400u;
+	usleep(1000);
+	HW32(0x0D800194) |= 0x400u;
+	usleep(100000);
+}
+
+static int disc_fail(int r, int step, u32 e, u64 t0)
+{
+	snprintf(g_disc_note, sizeof g_disc_note, "step %d, %u ms, error %08x, drive %08x %08x %08x", step,
+		(unsigned)ticks_to_millisecs(gettime() - t0), (unsigned)e, (unsigned)DI[0], (unsigned)DI[1], (unsigned)DI[7]);
+	return r;
 }
 
 static int dvd_read(void *h, uint64_t off, void *buf, uint32_t n)
@@ -368,27 +391,29 @@ static int dvd_read(void *h, uint64_t off, void *buf, uint32_t n)
 int disc_open(image *d)
 {
 	static u8 id[32] ATTRIBUTE_ALIGN(32);
-	u32 e;
-	int r;
+	u64 t0 = gettime();
+	u32 e = 0;
+	int r, k;
 	memset(d, 0, sizeof *d);
+	g_disc_note[0] = 0;
 	if (HW32(0x0D800064) != 0xFFFFFFFFu) return -3;
 	if (!g_dbuf && !(g_dbuf = memalign(32, DWIN))) return -1;
 	g_dn = 0;
-	HW32(0x0D8000E0) &= ~0x10u;                          /* spin up after the reset */
-	HW32(0x0D800194) &= ~0x400u;
-	usleep(1000);
-	HW32(0x0D800194) |= 0x400u;
-	usleep(100000);
-	e = di_error();
-	if (e == 0xFFFFFFFFu) return -1;
-	if ((e >> 24) == 1 || (e >> 24) == 2) return -2;
+	for (k = 0; k < 2; k++) {                            /* a drive that hangs gets one more reset */
+		di_reset();
+		e = di_error_in(20000);                          /* no answer until the disc has spun up */
+		if (e != 0xFFFFFFFFu) break;
+	}
+	if (k == 2) return disc_fail(-1, 1, e, t0);
+	if ((e >> 24) == 1) return disc_fail(-2, 1, e, t0);
 	r = di_cmd(0xA8000040, 0, 0x20, id, 0x20, 30000);    /* read the disc's ID: this starts it */
-	if (r < 0) return -1;
+	if (r < 0) return disc_fail(-1, 2, 0, t0);
 	if (r) {
 		e = di_error();
-		return (e >> 24) == 1 || (e >> 24) == 2 || (e & 0xFFFFFF) == 0x023A00 ? -2 : -4;
+		k = (e >> 24) == 1 || (e >> 24) == 3 || (e & 0xFFFFFF) == 0x023A00 ? -2 : -4;
+		return disc_fail(k, 2, e, t0);
 	}
-	if (id[0x18] != 0x5D || id[0x19] != 0x1C || id[0x1A] != 0x9E || id[0x1B] != 0xA3) return -5;
+	if (id[0x18] != 0x5D || id[0x19] != 0x1C || id[0x1A] != 0x9E || id[0x1B] != 0xA3) return disc_fail(-5, 3, 0, t0);
 	d->nf = 1;
 	d->read = dvd_read;
 	return 0;
