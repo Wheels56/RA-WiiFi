@@ -220,7 +220,7 @@ static int ra_request(const char *post)
 	}
 	io.read = s_read; io.write = s_write; io.ctx = &s;
 	g_blen = 0; g_body[0] = 0;
-	r = ra_https_post(g_tls, &io, "retroachievements.org", "/dorequest.php", "RA-WiiFi-Hasher/1.2.0",
+	r = ra_https_post(g_tls, &io, "retroachievements.org", "/dorequest.php", "RA-WiiFi-Hasher/1.2.1",
 	                  "application/x-www-form-urlencoded", post, seed, sizeof seed, g_days, secs, sink, 0, &g_res);
 	net_close(s);
 	if (r < 0) {
