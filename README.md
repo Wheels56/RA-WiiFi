@@ -52,31 +52,33 @@ Reports for anything marked "not tested" are very welcome; see [Reporting](#repo
    - [`d2x-v11-beta3.zip`](https://github.com/wiidev/d2x-cios/releases/tag/d2x-v11-beta3), the d2x cIOS
      Installer. Skip it if you already have the v11 beta3 one in `apps/d2x-cios-installer`;
    - `RA-WiiFi_WiiOnly` from the [latest release](../../releases/latest).
-3. **Prepare the installer.** Run **RA-WiiFi Hasher** from the Homebrew Channel and press **-**. It adds
-   the RA-WiiFi cIOS to the d2x installer's list. Nothing is installed yet.
+3. **Prepare the installer.** Open **RA-WiiFi** in the Homebrew Channel and choose **Tools** >
+   **Set up the cIOS**. It adds the RA-WiiFi cIOS to the d2x installer's list. Nothing is installed yet.
 4. **Install the cIOS.** Run the d2x cIOS Installer and choose:
    - cIOS: `d2x-v11-beta3-ra`
    - base: 56
    - slot: an empty one, e.g. **246**. Don't overwrite the slots USB Loader GX uses (usually
      248–251).
    - revision: 65535
-5. **Sign in and add your games.** In RA-WiiFi Hasher again:
-   - press **1** to sign in to RetroAchievements;
-   - press **A** to hash the games on the SD card and USB drive, or put a disc in and press **B**;
-   - press **2** to check which games RetroAchievements supports.
+5. **Sign in and add your games.** In RA-WiiFi again, under **Tools**:
+   - **Sign in** to RetroAchievements;
+   - **Hash new games** for the SD card and USB drive, or put a disc in and choose **Hash the disc**;
+   - **Check my games** shows which ones RetroAchievements supports.
+
+   Your games and achievements are then in the **Wii** tab.
 6. **Set up each game.** In USB Loader GX, open the game's settings:
    - **Game IOS:** Custom, and **Custom Game IOS:** the slot you installed to;
    - **Ocarina:** On, and **Hook type:** VBI.
 7. Start the game from USB Loader GX.
 
-New games only need step 5's **A** or **B**, and step 6.
+New games only need step 5's **Hash new games** or **Hash the disc**, and step 6.
 
 ### Updating
 
-Unzip the new release over the old one, then run RA-WiiFi Hasher and press **A**. If the release notes
+Unzip the new release over the old one, then open RA-WiiFi and choose **Hash new games**. If the release notes
 say the module changed, also do steps 3 and 4 again, with the same slot.
 
-If RetroAchievements ever changes who issues its website's security certificate, a new RA-WiiFi Hasher is
+If RetroAchievements ever changes who issues its website's security certificate, a new RA-WiiFi app is
 enough: it saves the list of trusted certificate authorities on the Wii, and the module reads it from
 there.
 
@@ -110,7 +112,7 @@ newer: 1.2.1 says "the drive doesn't answer". Unlocks in disc games, and USB dri
 
 ### The code files
 
-The hasher writes `/codes/<game ID>.gct` for each game (on the SD card, and on a FAT32 USB drive that
+The RA-WiiFi app writes `/codes/<game ID>.gct` for each game (on the SD card, and on a FAT32 USB drive that
 has USB Loader GX on it). It's a small Gecko code that counts the game's frames, so achievements are
 checked once per frame, draws the icons and plays the chime. It doesn't change anything in the game.
 
@@ -143,7 +145,7 @@ checked once per frame, draws the icons and plays the chime. It doesn't change a
 6. Play. Unlocks show in the window, and the disc-slot light pulses three times. Logs are in
    `%APPDATA%\RA-WiiFi\logs`.
 
-The code files from the hasher app also work here for the frame counter, but this version doesn't show
+The code files from the RA-WiiFi app on the Wii also work here for the frame counter, but this version doesn't show
 the icons yet.
 
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
@@ -225,7 +227,7 @@ over USB, plus RA-WiiFi's own messages for streaming frames.
 
 - `wii_module/source`: the Wii + PC module. `pc_app`: its PC app.
 - `wii_module/wiionly`: the Wii-only module. It uses memory IOS leaves free (about 2.9 MB).
-- `wii_hasher`: the hasher app, and `wii_hash.py`, the same hash on a PC.
+- `wii_hasher`: the RA-WiiFi app for the Homebrew Channel, and `wii_hash.py`, the same hash on a PC.
 - `wii_popup`: the frame counter, icons and Wii Remote chime.
 - `wii_module/feas`: memory and feasibility tests.
 
@@ -236,7 +238,7 @@ python wii_module\build.py               # -> release\RAWIFI.app (needs arm-none
 python wii_module\wiionly\build_wo.py --public   # -> release\wii_only_public\RAWIFI.app (Wii-only module)
 bash wii_popup/build.sh                  # (in WSL/Linux, devkitPPC) -> the code file: frame counter, icons, chime
 bash wii_hasher/build.sh                 # (in WSL/Linux, devkitPPC) -> release/sd_card/apps/rawifi_hasher
-python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>   # the hasher app's cIOS setup, on a PC
+python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder>   # the app's cIOS setup, on a PC
 python wii_module\wiionly\make_ca_list.py ...   # -> ca_list.h, the trusted certificate authorities (see the file)
 python pc_app\native\build_dll.py        # -> pc_app\wiira_rc.dll (Visual Studio + clang-cl)
 python pc_app\tests\test_sim.py          # simulated Wii + fake RetroAchievements server

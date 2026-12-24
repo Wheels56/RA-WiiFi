@@ -1,4 +1,4 @@
-"""Write RA-WiiFi's Gecko code (sd:/codes/<GAMEID>.gct) on a PC. The RA-WiiFi Hasher
+"""Write RA-WiiFi's Gecko code (sd:/codes/<GAMEID>.gct) on a PC. The RA-WiiFi app
 app does the same on the Wii.
 
 By default this is the frame counter with the on-screen icons (wii_popup/popup.gct);

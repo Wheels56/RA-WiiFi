@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include "ciosmap.h"
 #include "setup.h"
+#include "ui.h"
+#define printf ui_printf
 
 #define INST "/apps/d2x-cios-installer"
 #define LIST "ciosmaps.xml"

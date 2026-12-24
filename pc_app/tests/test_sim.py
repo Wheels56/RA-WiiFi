@@ -75,7 +75,7 @@ class SimWii:
         self.wl_seq = 0
         self.frame = 0
         self.unlocked = []
-        self.refetches = 0
+        self.refetches = self.appends = 0
 
     def xfer(self, req, pad):
         self.link.send(req)
@@ -122,6 +122,12 @@ class SimWii:
             assert len(self.wl) == total
             self.wl_seq = seq
             self.refetches += 1
+        elif evt == wiira.EVT_WATCHLIST_APPEND:
+            seq, n = struct.unpack(">HH", rep[6:10])
+            if seq == (self.wl_seq + 1) & 0xFFFF:   # (main.c drops any other)
+                self.wl += struct.unpack(f">{n}I", rep[10:10 + 4 * n])
+                self.wl_seq = seq
+                self.appends += 1
         elif evt == wiira.EVT_ACHIEVEMENT:
             aid, tlen = struct.unpack(">IB", rep[6:11])
             self.unlocked.append((aid, rep[11:11 + tlen].decode()))
@@ -135,8 +141,9 @@ class SimStreamWii(SimWii):
     """The stream side (hello version 2): records every frame, sends what piled up as one batch,
     keeps records until a reply confirms them, as main.c's stream code does."""
 
-    def __init__(self, sock, game_id=b"RTSTE1", stream_id=0x1234):
+    def __init__(self, sock, game_id=b"RTSTE1", stream_id=0x1234, md5=b""):
         super().__init__(sock, game_id)
+        self.md5 = md5          # from the hasher app's table (hello version 3)
         self.stream_id = stream_id
         self.recs = []          # (seq, bytes) not yet confirmed
         self.next_seq = 1
@@ -144,7 +151,7 @@ class SimStreamWii(SimWii):
         self.force_full = False
 
     def hello(self):
-        self.link.send(b"WRA1" + self.game_id + b"\x02\x00")
+        self.link.send(b"WRA1" + self.game_id + (b"\x03\x01" + self.md5 if self.md5 else b"\x02\x00"))
         rep = self.link.recv(30)
         assert rep[:4] == b"RDY2", rep
         pid, plast = struct.unpack(">II", rep[4:12])
@@ -196,6 +203,12 @@ class SimStreamWii(SimWii):
             assert len(self.wl) == total
             self.wl_seq = seq
             self.refetches += 1
+        elif evt == wiira.EVT_WATCHLIST_APPEND:
+            seq, n = struct.unpack(">HH", rep[6:10])
+            if seq == (self.wl_seq + 1) & 0xFFFF:   # (main.c drops any other)
+                self.wl += struct.unpack(f">{n}I", rep[10:10 + 4 * n])
+                self.wl_seq = seq
+                self.appends += 1
         elif evt == wiira.EVT_ACHIEVEMENT:
             aid, tlen = struct.unpack(">IB", rep[6:11])
             self.unlocked.append((aid, rep[11:11 + tlen].decode()))
@@ -280,6 +293,119 @@ class StreamTest(unittest.TestCase):
         b.close()
         t.join(5)
 
+    def test_the_wiis_own_hash_wins(self):
+        """The hash from the Wii (the hasher app's table) is used, not a saved one, and nobody is
+        asked; pointed-to addresses arrive with a reply, without fetching the list again."""
+        asked = []
+        ra = FakeRA()
+
+        def http(url, post, ctype):
+            q = urllib.parse.parse_qs(post.decode() if post else "")
+            if q.get("r") == ["achievementsets"]:
+                asked.append(q["m"][0])
+            return ra(url, post, ctype)
+
+        rc = wiira.RC(http=http)
+        rc.login_token("tester", "tok")
+        a, b, t, session = self.start(rc, dict(self.GOOD, _interactive=True))
+        wii = SimStreamWii(b, md5=b"a" * 32)
+        wii.boot()
+        self.assertEqual(asked, ["a" * 32])
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(8)
+        self.assertIn(0x3010, wii.wl)
+        self.assertGreaterEqual(wii.appends, 1)
+        self.assertEqual(wii.refetches, 0)
+        wii.mem[0x3010] = 7
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [102])
+        b.close()
+        t.join(5)
+
+    def test_nothing_for_this_game(self):
+        """RetroAchievements has no set for the Wii's hash: said once, and the connection is kept
+        (no new tries every second)."""
+        calls = []
+        ra = FakeRA()
+
+        def http(url, post, ctype):
+            q = urllib.parse.parse_qs(post.decode() if post else "")
+            calls.append(q.get("r"))
+            if q.get("r") == ["achievementsets"]:
+                return 404, json.dumps({"Success": False, "Status": 404, "Code": "not_found", "Error": "Unknown game."}).encode()
+            return ra(url, post, ctype)
+
+        rc = wiira.RC(http=http)
+        rc.login_token("tester", "tok")
+        a, b, t, session = self.start(rc, {"_interactive": True})
+        link = wiira.Link(b)
+        link.send(b"WRA1RTSTE1\x03\x00" + b"b" * 32)
+        self.assertEqual(link.recv(10), b"NON1")
+        self.assertTrue(t.is_alive(), "the connection stays")
+        self.assertEqual(calls.count(["achievementsets"]), 1)
+        b.close()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_game_started_again(self):
+        """The same game after a reset of the Wii: a new stream, so progress starts over; and the
+        app still catches what happens next."""
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        resets = []
+        real = rc.reset
+        rc.reset = lambda: (resets.append(1), real())
+        settings = dict(self.GOOD)
+        a, b, t, session = self.start(rc, settings)
+        wii = SimStreamWii(b)
+        wii.boot()
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(8)
+        a.close()
+        b.close()
+        t.join(5)
+        self.assertEqual(resets, [])
+        a, b, t, session = self.start(rc, settings)
+        wii = SimStreamWii(b, stream_id=0x9999)
+        wii.boot()
+        self.assertIn(0x3010, wii.wl, "(the old list, until the app sees it's a new start)")
+        wii.run_frames(8)
+        self.assertEqual(resets, [1])
+        self.assertNotIn(0x3010, wii.wl)
+        wii.put32(0x2000, 0x80004000)
+        wii.run_frames(8)
+        self.assertIn(0x4010, wii.wl)
+        wii.mem[0x4010] = 7
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [102])
+        b.close()
+        t.join(5)
+
+    def test_full_list_starts_over(self):
+        """Pointers that keep moving don't fill the watchlist up for good."""
+        ra = FakeRA()
+        rc = wiira.RC(http=ra)
+        rc.login_token("tester", "tok")
+        saved = wiira.MAX_WATCH
+        wiira.MAX_WATCH = 12
+        try:
+            a, b, t, session = self.start(rc, dict(self.GOOD))
+            wii = SimStreamWii(b)
+            wii.boot()
+            for k in range(20):
+                wii.put32(0x2000, 0x80003000 + 0x100 * k)
+                wii.run_frames(12)
+                self.assertIn(0x3010 + 0x100 * k, wii.wl)
+                self.assertLessEqual(len(wii.wl), 12)
+            wii.mem[0x3010 + 0x100 * 19] = 7
+            wii.run_frames(4)
+            self.assertEqual([u[0] for u in wii.unlocked], [102])
+            b.close()
+            t.join(5)
+        finally:
+            wiira.MAX_WATCH = saved
+
     def test_batch_sent_twice_is_checked_once(self):
         ra = FakeRA()
         rc = wiira.RC(http=ra)
@@ -356,6 +482,12 @@ class SimTest(unittest.TestCase):
         for _ in range(5):
             wii.step()
         self.assertEqual(wii.unlocked, [])
+        settings["_test"] = True             # Tools, "Test trophy": once, and only on the Wii
+        for _ in range(3):
+            wii.step()
+        self.assertEqual([u[0] for u in wii.unlocked], [0])
+        self.assertEqual(ra.awards, [])
+        wii.unlocked.clear()
         wii.mem[0x1234] = 5
         for _ in range(3):
             wii.step()
@@ -489,6 +621,52 @@ class SimTest(unittest.TestCase):
             session.run()
         except (ConnectionError, OSError):
             pass
+
+
+class GameCubeTest(unittest.TestCase):
+    """Nintendont with the Wi-Fi link: one snapshot per frame, and it says when a game is starting."""
+
+    start = StreamTest.start
+
+    def test_every_frame_is_checked(self):
+        rc = wiira.RC(http=FakeRA())
+        rc.login_token("tester", "tok")
+        settings = {}
+
+        def connect(starting):
+            a, b, t, session = self.start(rc, settings)
+            wii = SimWii(b, b"GFTE01")
+            wii.link.send(b"WRA1GFTE01\x03\x00" + b"a" * 32 + b"G" + bytes([starting]))
+            self.assertEqual(wii.link.recv(30)[:3], b"RDY")
+            wii.fetch_watchlist()
+            return a, b, t, session, wii
+
+        a, b, t, session, wii = connect(1)
+        self.assertTrue(session.gamecube)
+        for _ in range(4):
+            wii.step()
+        wii.mem[0x1234] = 5
+        wii.step()
+        wii.step()
+        self.assertEqual([u[0] for u in wii.unlocked], [101])
+        wii.frame += 4   # frames the Wii couldn't send still count towards timers
+        n, real = [], rc.do_frame
+        rc.do_frame = lambda: (n.append(1), real())
+        wii.step()
+        rc.do_frame = real
+        self.assertEqual(len(n), 5)
+        b.close()
+        t.join(5)
+        a, b, t, session, wii = connect(0)   # the connection dropped: carry on
+        self.assertIn("_stream", settings)
+        wii.step()
+        b.close()
+        t.join(5)
+        a, b, t, session, wii = connect(1)   # the game was started again
+        self.assertIsNone(session.last_frame)
+        wii.step()
+        b.close()
+        t.join(5)
 
 
 if __name__ == "__main__":

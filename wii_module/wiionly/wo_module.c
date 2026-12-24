@@ -461,23 +461,7 @@ static void led_step(void)
 	else if (led_mode == 3) led_set(((led_until - now) / 200u) % 2u == 0 && (led_until - now) > 400u);
 }
 
-/* ---- on-screen icons (wii_popup): written into the game's code list ----
- * The hasher app's code file draws them; this only says which one. Without that
- * code loaded (Ocarina off, an older file) nothing is written. */
-enum { ICON_NONE, ICON_LOADING, ICON_READY, ICON_TROPHY };
-static u32 icon_want, icon_sent, icon_n, icon_writes;
-
-static void icon_set(u32 icon)
-{
-	icon_want = ++icon_n << 8 | icon;
-}
-
-/* runs that code in games that don't hand over a new picture every frame */
-#define RF_RD(a)       (*(volatile u32 *)(a))
-#define RF_WR(a, v)    (*(volatile u32 *)(a) = (v))
-#define RF_FRESH(a)    os_sync_before_read((void *)(a), 32)
-#define RF_FLUSH(a)    os_sync_after_write((void *)(a), 32)
-#include "wo_refresh.h"
+#include "../source/icon_box.h"
 
 /* also looks for cheat codes: once a second until the icon code is found, then
  * every 5 s (codes can be added mid-game) */
@@ -494,16 +478,7 @@ static void codes_step(void)
 				wo_core_cheats_found();
 		}
 	}
-	if (cheat_scan_icons && icon_sent != icon_want) {
-		volatile u32 *m = (volatile u32 *)cheat_scan_icons;
-		os_sync_before_read((void *)m, 32);
-		if (m[0] == 0x52415769u && m[1] == 0x69506F70u) {   /* "RAWiiPop", still there */
-			m[2] = icon_want;                /* (alone in its cache line: popup.c) */
-			os_sync_after_write((void *)m, 32);
-			icon_sent = icon_want;
-			icon_writes++;
-		}
-	}
+	icon_send();
 }
 
 static void on_unlock(uint32_t id, uint32_t points)
@@ -524,75 +499,7 @@ static void check_area(void)
 	g_area_ok = (n == 0 && ra_https_ctx_size() <= WO_TLS_SIZE);
 }
 
-/* ---- the game table the hasher app saves on NAND ----
- * /shared2/rawifi.txt: lines "ID VV hash" (VV = disc version, hex). Read in
- * small pieces so the module needs no big buffer. */
-static const char nand_path[] ALIGNED32 = "/shared2/rawifi.txt";
-static char  g_nand_hash[33];
-static s32   g_nand_state;      /* 1 found, 0 not in the file, <0 open/read error */
-static u32   g_nand_lines, g_disc_ver;
-static const char *g_hash_from = "none";
-
-static int hexv(char c)
-{
-	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-}
-
-/* one line: "RLGE64 01 239aff994ae430e60f42a37e1e941f13" */
-static int nand_line(const char *l, u32 n, const u8 *id, u32 ver)
-{
-	u32 i, v;
-	if (n < 6 + 1 + 2 + 1 + 32) return 0;
-	g_nand_lines++;
-	if (memcmp(l, id, 6) || l[6] != ' ' || l[9] != ' ') return 0;
-	if (hexv(l[7]) < 0 || hexv(l[8]) < 0) return 0;
-	v = (u32)(hexv(l[7]) * 16 + hexv(l[8]));
-	if (v != ver) return 0;
-	for (i = 0; i < 32; i++) {
-		if (hexv(l[10 + i]) < 0) return 0;
-		g_nand_hash[i] = l[10 + i] >= 'A' && l[10 + i] <= 'F' ? l[10 + i] + 32 : l[10 + i];
-	}
-	g_nand_hash[32] = 0;
-	return 1;
-}
-
-/* Open one of the hasher's files on the Wii's own NAND. With "full" NAND
- * emulation (USB games can have it) d2x sends "/..." to the USB drive, where these
- * files aren't; "#..." is its name for the real NAND, for threads with that right.
- * Another cIOS has no such name: then the plain path. */
-static s32 open_nand(const char *path)
-{
-	static char real[32] ALIGNED32;
-	s32 fd;
-	u32 i;
-	Swi_MLoad(36, (u32)os_get_thread_id(), 1, 0);      /* TID_RIGHTS_FORCE_REAL_NAND */
-	for (i = 0; path[i] && i < sizeof real - 1; i++) real[i] = path[i];
-	real[i] = 0;
-	real[0] = '#';
-	fd = os_open(real, 1);
-	return fd >= 0 ? fd : os_open(path, 1);
-}
-
-static char g_nand_buf[512] ALIGNED32;      /* for reading NAND files (frame thread only) */
-
-static s32 nand_lookup(const u8 *id, u32 ver)
-{
-	char *const buf = g_nand_buf;
-	static char line[64];
-	u32 ll = 0, i;
-	s32 fd, n, found = 0;
-	fd = open_nand(nand_path);
-	if (fd < 0) return fd;
-	while (!found && (n = os_read(fd, buf, sizeof g_nand_buf)) > 0) {
-		for (i = 0; i < (u32)n && !found; i++) {
-			if (buf[i] == '\n') { found = nand_line(line, ll, id, ver); ll = 0; }
-			else if (ll < sizeof line - 1) line[ll++] = buf[i];
-		}
-	}
-	if (!found && ll) found = nand_line(line, ll, id, ver);
-	os_close(fd);
-	return found;
-}
+#include "../source/game_table.h"
 
 /* the sign-in the hasher app saves: "user\ntoken\ndays\n" */
 static const char user_path[] ALIGNED32 = "/shared2/rawifi.usr";
@@ -682,7 +589,7 @@ static u32 frame_thread(void *arg)
 		g_hash_from = "built-in table";
 	}
 	if (!g_hash) {
-		g_step = "no RetroAchievements hash for this game (run the RA-WiiFi Hasher app)";
+		g_step = "no RetroAchievements hash for this game (RA-WiiFi app: Tools, Hash new games)";
 		for (;;) fr_sleep(60000);
 	}
 
@@ -717,7 +624,7 @@ static u32 frame_thread(void *arg)
 	if (g_acct_state == 1) wo_core_start(g_acct_user, g_acct_token, g_hash);
 	else if (WO_USER[0]) wo_core_start(WO_USER, WO_TOKEN, g_hash);
 	else {
-		g_step = "not signed in: run the RA-WiiFi Hasher app and press 1";
+		g_step = "not signed in (RA-WiiFi app: Tools, Sign in)";
 		icon_set(ICON_NONE);
 		codes_step();
 		for (;;) fr_sleep(60000);

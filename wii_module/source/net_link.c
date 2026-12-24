@@ -9,11 +9,13 @@
  * in wii-ra-adapter): one reply per request, in order, byte for byte.
  *
  * Wire: every message both ways is a frame = u16 big-endian length + bytes.
- *   Wii -> PC, first frame after connecting: "WRA1" + 6-byte game ID + 2
- *     reserved bytes (the hello). The PC app loads the game's achievements
- *     and answers with one frame: "RDY1" (ready; "RDY2" + stream id + last
- *     record when it takes frame batches) or "ERR1"+text (it then
- *     closes). ra_usb_init returns 0 only after "RDY1".
+ *   Wii -> PC, first frame after connecting: "WRA1" + 6-byte game ID +
+ *     version + disc version (the hello), then the game's RetroAchievements
+ *     hash (32 characters) if the hasher app has it. The PC app loads the
+ *     game's achievements and answers with one frame: "RDY1" (ready; "RDY2" +
+ *     stream id + last record when it takes frame batches), "NON1" (nothing
+ *     for this game: stay connected, but there is nothing to do) or
+ *     "ERR1"+text (it then closes). ra_usb_init returns 0 only after "RDY".
  *   then: one frame per RA request, one frame per RA reply.
  *
  * Threads: a network thread brings Wi-Fi up (same order as libogc's
@@ -38,12 +40,13 @@
 #include "swi_mload.h"
 #include "vi.h"
 #include "usb_link.h"
+#include "extras.h"
 
 #if RA_LINK_NET
 
 #define RA_NET_TCP_PORT  47831
 #define RA_NET_UDP_PORT  47830
-#define NET_VERSION      2   /* 2: can stream frame batches (the app answers "RDY2") */
+#define NET_VERSION      3   /* 2: can stream frame batches (the app answers "RDY2"); 3: sends the hash */
 #define RA_USB_EIDLE     (-305)   /* reap with nothing posted (as usb_link.c) */
 
 #define ALIGNED32 __attribute__((aligned(32)))
@@ -643,7 +646,9 @@ void ra_net_read_game_id(u8 *out)
  * (0 = as long as that connection lasts). 0: ready. */
 static s32 hello_once(u32 wait_ms)
 {
-	static u8 hello[12];
+	static u8 hello[44];
+	static u8 failed;            /* no loading dots again after a failed try: they'd flash */
+	const char *hash = ra_extras_hash();
 	s32 n;
 	u32 waited = 0;
 
@@ -654,15 +659,20 @@ static s32 hello_once(u32 wait_ms)
 	memcpy(hello, "WRA1", 4);
 	memcpy(hello + 4, g_game_id, 6);
 	hello[10] = NET_VERSION;
-	hello[11] = 0;
-	if (send_frame(hello, sizeof(hello)) < 0) {
+	hello[11] = (u8)ra_extras_disc_version();
+	if (hash)
+		memcpy(hello + 12, hash, 32);
+	if (send_frame(hello, hash ? 44 : 12) < 0) {
 		link_reset();
 		return RA_USB_EDEAD;
 	}
+	if (!wait_ms && !failed)
+		ra_extras_icon(EXTRA_ICON_LOADING);
 	for (;;) {   /* the app may take a while: it logs in and downloads the set */
-		n = recv_frame(1000);
+		ra_extras_step();
+		n = recv_frame(200);
 		if (n == RA_USB_ETIMEOUT) {
-			waited += 1000;
+			waited += 200;
 			if (g_client_gen != r_gen || (wait_ms && waited >= wait_ms))
 				break;
 			continue;
@@ -681,10 +691,21 @@ static s32 hello_once(u32 wait_ms)
 			frame_pop((u32)n);
 			r_ready = 1;
 			g_link_ok = 1;
+			failed = 0;
 			return 0;
+		}
+		if (n >= 4 && memcmp(r_rx + 2, "NON1", 4) == 0) {   /* no achievements for this game */
+			frame_pop((u32)n);
+			g_link_ok = 1;       /* (the connection is fine: nothing to repair) */
+			ra_extras_icon(EXTRA_ICON_NONE);
+			continue;
 		}
 		frame_pop((u32)n);
 		break;   /* ERR1 or junk */
+	}
+	if (!wait_ms && !failed) {
+		failed = 1;
+		ra_extras_icon(EXTRA_ICON_NONE);
 	}
 	link_reset();
 	return RA_USB_EDEAD;
@@ -713,8 +734,10 @@ s32 ra_usb_init(void)
 	}
 	for (;;) {
 		top_check();
-		while (!g_net_up)
+		while (!g_net_up) {
+			ra_extras_step();
 			ra_sleep(200);
+		}
 		if (r_top < 0) {
 			r_top = os_open(top_path, 0);
 			if (r_top < 0) {
@@ -722,8 +745,10 @@ s32 ra_usb_init(void)
 				continue;
 			}
 		}
-		while (g_client < 0 || g_client_gen == r_gen)
+		while (g_client < 0 || g_client_gen == r_gen) {
+			ra_extras_step();
 			ra_sleep(100);
+		}
 		if (hello_once(0) == 0)
 			return 0;
 		ra_sleep(500);
