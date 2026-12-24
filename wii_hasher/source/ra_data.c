@@ -203,7 +203,7 @@ static void load_library(void)
 				g->id = (uint32_t)strtoul(field(&p), 0, 10); g->n = atoi(field(&p)); g->got = atoi(field(&p)); g->hard = atoi(field(&p));
 				snprintf(g->icon, sizeof g->icon, "%.23s", field(&p));
 				snprintf(g->title, sizeof g->title, "%.95s", field(&p));
-				g->sys = atoi(field(&p)) == GAMECUBE ? GAMECUBE : WII;   /* (saved by 1.3.0: only Wii games) */
+				g->sys = atoi(field(&p)) == GAMECUBE ? GAMECUBE : WII;   /* (older files: only Wii games) */
 				if (g->id && g->title[0]) c++;
 			}
 		}
