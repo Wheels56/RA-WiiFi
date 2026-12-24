@@ -222,7 +222,220 @@ class SimStreamWii(SimWii):
         self.send_batch()
 
 
+class SimPlanWii(SimStreamWii):
+    """Hello version 4: follows the app's read plan (wii_module/source/ra_plan.h) as main.c does. Only what
+    the test set needs: plain reads, and reads through a pointer kept as a big-endian address."""
+
+    part = 4000             # a record longer than this is split
+    fetches = 0
+    plan = b""
+
+    def hello(self):
+        self.link.send(b"WRA1" + self.game_id + b"\x04\x01" + (self.md5 or b"a" * 32))
+        rep = self.link.recv(30)
+        assert rep[:4] == b"RDY2" and len(rep) == 20, rep
+        pid, plast, n, crc = struct.unpack(">4I", rep[4:20])
+        if pid == self.stream_id and self.recs and plast >= self.recs[0][0] - 1:
+            self.recs = [r for r in self.recs if r[0] > plast]
+        else:
+            self.recs = []
+            self.force_full = True
+        if n * 8 != len(self.plan) or crc != zlib.crc32(self.plan):
+            self.fetch_plan(n, crc)
+
+    def boot(self):
+        self.hello()
+
+    def fetch_plan(self, n, crc):
+        self.plan, idx = b"", 0
+        self.fetches += 1
+        while len(self.plan) < 8 * n:
+            rep = self.xfer(struct.pack(">BBHH", 0x52, 0x0B, 2, idx), 6)
+            size = struct.unpack(">H", rep[4:6])[0]
+            assert struct.unpack(">I", rep[6 + size:10 + size])[0] == zlib.crc32(rep[:6 + size]), "bad CRC"
+            cidx, count, total, last, _ = struct.unpack(">HHHBB", rep[6:14])
+            assert (cidx, total) == (idx, n) and count
+            self.plan += rep[14:14 + 8 * count]
+            assert last == (len(self.plan) == 8 * n)
+            idx += 1
+        assert zlib.crc32(self.plan) == crc
+        self.nodes = [struct.unpack_from(">IHBB", self.plan, 8 * i) for i in range(n)]
+        self.vals = [b""] * n
+        self.recs = []
+        self.force_full = True
+
+    def add(self, kind, body):
+        body = struct.pack(">BI", kind, self.frame) + body
+        self.recs.append((self.next_seq, struct.pack(">H", len(body)) + body))
+        self.next_seq += 1
+
+    def capture(self):
+        self.frame += 1
+        full, self.force_full = self.force_full, False
+        out, skip, first = b"", 0, wiira.REC_FIRST
+        for i, (operand, parent, op, size) in enumerate(self.nodes):
+            assert op & 31 == 1, "only reads in this set"
+            width = (op >> 5 & 3) + 1
+            if parent != 0xFFFF:
+                assert size & 31 == 17
+                operand += struct.unpack(">I", self.vals[parent])[0] & (0x1FFFFFFF if size & 0x80 else 0xFFFFFFFF)
+            now = bytes(self.mem.get(operand + k, 0) for k in range(width))
+            changed = now != (bytes(width) if full else self.vals[i])
+            self.vals[i] = now
+            if not changed:
+                skip += 1
+                continue
+            out += b"\xff" * (skip // 255) + bytes([skip % 255]) + now
+            skip = 0
+            if len(out) > self.part:
+                self.add(wiira.REC_PLAN_PART | first, out)
+                out, first = b"", 0
+        self.add((wiira.REC_PLAN_FULL if full else wiira.REC_PLAN) | first, out)
+
+    def send_batch(self):
+        """As the stream's, but a changed list only means: send a full record."""
+        if not self.recs:
+            return None
+        sent = list(self.recs)
+        payload = struct.pack(">IIH", self.stream_id, sent[0][0], len(sent)) + b"".join(r for _, r in sent)
+        rep = self.xfer(struct.pack(">BBH", 0x52, wiira.CMD_SNAPSHOT_BATCH, len(payload)) + payload, 0)
+        self.recs = self.recs[len(sent):]
+        if rep[2] == wiira.EVT_WATCHLIST_UPDATE:
+            self.force_full = True
+        elif rep[2] == wiira.EVT_ACHIEVEMENT:
+            aid, tlen = struct.unpack(">IB", rep[6:11])
+            self.unlocked.append((aid, rep[11:11 + tlen].decode()))
+        return rep[2]
+
+
 class StreamTest(unittest.TestCase):
+    def plan_wii(self, settings=None, part=4000):
+        rc = wiira.RC(http=FakeRA())
+        rc.login_token("tester", "tok")
+        settings = settings if settings is not None else {}
+        a, b, t, session = self.start(rc, settings)
+        wii = SimPlanWii(b, md5=b"a" * 32)
+        wii.part = part
+        wii.boot()
+        return rc, settings, a, b, t, session, wii
+
+    def test_plan_catches_a_moving_pointer(self):
+        """The pointer moves every frame, and the pointed-to byte is right for one frame only."""
+        for part in (4000, 1):   # (1: every frame in several pieces)
+            rc, _, a, b, t, session, wii = self.plan_wii(part=part)
+            for k in range(40):
+                base = 0x3000 + 0x100 * k
+                wii.put32(0x2000, 0x80000000 + base)
+                wii.mem[base + 0x10] = 7 if k == 21 else 0
+                wii.capture()
+                if k % 4 == 3:
+                    wii.send_batch()
+            wii.run_frames(4)
+            self.assertEqual([u[0] for u in wii.unlocked], [102])
+            self.assertEqual((session.frames, session.deferred, session.missed), (44, 0, 0))
+            self.assertEqual(rc.dll.wiira_stray_reads(), 0)
+            b.close()
+            t.join(5)
+
+    def test_plan_kept_through_a_dropped_connection(self):
+        rc, settings, a, b, t, session, wii = self.plan_wii()
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(8)
+        a.close()
+        b.close()
+        t.join(5)
+        for i in range(30):
+            wii.mem[0x3010] = 7 if i == 10 else 0
+            wii.capture()
+        a, b, t, session = self.start(rc, settings)
+        wii.link = wiira.Link(b)
+        wii.hello()
+        self.assertEqual((len(wii.recs), wii.fetches), (30, 1), "nothing lost, the plan not sent again")
+        wii.run_frames(2)
+        self.assertEqual([u[0] for u in wii.unlocked], [102])
+        self.assertEqual(session.frames, 32)
+        b.close()
+        t.join(5)
+
+    def test_plan_leaves_out_other_regions(self):
+        """Groups for the game's other versions aren't read, unless they can still do something."""
+        us, eu = (int.from_bytes(i, "little") for i in (b"RTST", b"RTSP"))
+        there = "0xH005000=7"
+        for name, group, read in (
+                ("this game", f"0xX000000={us}_{there}", True),
+                ("another game", f"0xX000000={eu}_{there}", False),
+                ("another game, not", f"0xX000000!={us}_{there}", False),
+                ("another game, paused", f"P:0xX000000!={eu}_R:0xH005000=1_{there}", False),
+                ("this game, not paused", f"P:0xX000000!={us}_R:0xH005000=1_{there}", True),
+                ("a reset reaches the whole achievement", f"0xX000000={eu}_R:{there}", True),
+                ("another pause", f"0xX000000={eu}_P:{there}", True),
+                ("progress counts from a false group", f"0xX000000={eu}_M:0xH005000=7", True),
+                ("progress of another game", f"Q:0xX000000={eu}_M:0xH005000=7", False),
+                ("part of a longer check", f"O:0xX000000={eu}_{there}", True),
+                ("counted check", f"0xX000000={eu}.3._{there}", True)):
+            fake = FakeRA()
+
+            def http(url, post, ctype):
+                code, body = fake(url, post, ctype)
+                return code, body.replace(b'"0xH001234=5"', json.dumps(f"0xH001234=5S{group}S0xH006000=1").encode())
+
+            rc = wiira.RC(http=http)
+            rc.login_token("tester", "tok")
+            self.assertEqual(rc.load_game("a" * 32)[0], 0)
+            whole = [struct.unpack(">I", rc.plan()[i:i + 4])[0] for i in range(0, len(rc.plan()), 8)]
+            cut = rc.plan("RTSTE1")
+            cut = [struct.unpack(">I", cut[i:i + 4])[0] for i in range(0, len(cut), 8)]
+            self.assertIn(0x5000, whole, name)
+            self.assertEqual((0x5000 in cut, 0x6000 in cut, 0x1234 in cut), (read, True, True), name)
+
+    def test_plan_lost_records(self):
+        """Records that never arrive: the app asks for a full record and goes on from there, without an
+        unlock out of half-known memory."""
+        rc, _, a, b, t, session, wii = self.plan_wii()
+        wii.put32(0x2000, 0x80003000)
+        wii.run_frames(8)
+        wii.put32(0x2000, 0x80004000)
+        wii.capture()
+        wii.recs = []
+        wii.mem[0x3010] = 7       # (where the app still thinks the pointer goes)
+        wii.capture()
+        self.assertEqual(wii.send_batch(), wiira.EVT_WATCHLIST_UPDATE)
+        wii.run_frames(4)
+        self.assertEqual(wii.unlocked, [])
+        wii.mem[0x4010] = 7
+        wii.run_frames(4)
+        self.assertEqual([u[0] for u in wii.unlocked], [102])
+        b.close()
+        t.join(5)
+
+    def test_plan_after_the_app_or_game_restarts(self):
+        rc, settings, a, b, t, session, wii = self.plan_wii()
+        wii.run_frames(8)
+        b.close()
+        t.join(5)
+        rc2 = wiira.RC(http=FakeRA())   # the app, closed and opened again: the Wii still has the plan
+        rc2.login_token("tester", "tok")
+        settings = {}
+        a, b, t, session = self.start(rc2, settings)
+        wii.link = wiira.Link(b)
+        wii.hello()
+        wii.run_frames(4)   # (rcheevos wants to see it false first)
+        wii.mem[0x1234] = 5
+        wii.run_frames(8)
+        self.assertEqual(([u[0] for u in wii.unlocked], wii.fetches), ([101], 1))
+        b.close()
+        t.join(5)
+        a, b, t, session = self.start(rc2, settings)   # the game, started again
+        wii = SimPlanWii(b, stream_id=0x9999, md5=b"a" * 32)
+        wii.boot()
+        wii.put32(0x2000, 0x80005000)
+        wii.run_frames(4)
+        wii.mem[0x5010] = 7
+        wii.run_frames(8)
+        self.assertEqual([u[0] for u in wii.unlocked], [102])
+        b.close()
+        t.join(5)
+
     GOOD = {"games": {"RTSTE1": "0123456789abcdef0123456789abcdef"}}
 
     def start(self, rc, settings):
@@ -398,6 +611,12 @@ class StreamTest(unittest.TestCase):
                 wii.run_frames(12)
                 self.assertIn(0x3010 + 0x100 * k, wii.wl)
                 self.assertLessEqual(len(wii.wl), 12)
+            # Back to an address dropped long ago: it's asked for again, not taken from memory.
+            wii.put32(0x2000, 0x80003000)
+            wii.run_frames(12)
+            self.assertIn(0x3010, wii.wl)
+            wii.put32(0x2000, 0x80003000 + 0x100 * 19)
+            wii.run_frames(12)
             wii.mem[0x3010 + 0x100 * 19] = 7
             wii.run_frames(4)
             self.assertEqual([u[0] for u in wii.unlocked], [102])
@@ -621,6 +840,33 @@ class SimTest(unittest.TestCase):
             session.run()
         except (ConnectionError, OSError):
             pass
+
+
+class StallTest(unittest.TestCase):
+    def test_a_silence_is_explained(self):
+        """1.5 s without data, in which the Wii starts answering again half-way."""
+        lines, t0 = [], time.monotonic()
+        back = lambda *_: time.monotonic() - t0 > 1.1
+        saved = wiira.log, wiira.ping, wiira.ask_module, wiira.default_router
+        wiira.log, wiira.ping, wiira.ask_module = lines.append, lambda ip: ip == "router" or back(), back
+        wiira.default_router = lambda: "router"
+        a, b = socket.socketpair()
+        try:
+            link = wiira.Link(a)
+            watch = wiira.StallWatch(link, "wii")
+            watch.start()
+            time.sleep(1.5)
+            b.sendall(b"\0\1x")
+            self.assertEqual(link.recv(1), b"x")
+            time.sleep(0.6)              # (a short silence says nothing)
+            watch.stop()
+            watch.join(3)
+        finally:
+            wiira.log, wiira.ping, wiira.ask_module, wiira.default_router = saved
+            a.close()
+            b.close()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"for 1\.[5-7] s\. .*Wii \[ +\.+#+\.?\] module \[ +\.+#+\] router \[ +#+\]")
 
 
 class GameCubeTest(unittest.TestCase):

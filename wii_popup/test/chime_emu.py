@@ -12,8 +12,9 @@ rr=lambda r:mu.reg_read(UC_PPC_REG_0+r)
 pk=[]; log=[]; st={'on':0,'busy':0}; FN={}
 def hook(u,a,s,_):
     if a in FN:
-        v=FN[a](); mr(3,v&0xffffffff); u.reg_write(UC_PPC_REG_PC,u.reg_read(UC_PPC_REG_LR))
-C,E,S,CS,P=0x801c1790,0x801c174c,0x801c2fec,0x801c2f68,0x801a0840
+        v=FN[a](); mr(3,v&0xffffffff); mr(1,rr(1)+FR.get(a,0)); u.reg_write(UC_PPC_REG_PC,u.reg_read(UC_PPC_REG_LR))
+C,E,S,CS,P=0x801c1794,0x801c174c,0x801c2ff0,0x801c2f68,0x801a0840
+FR={C:0x600,S:0x80}   # (caught after their first instruction, which the chime replaces while it plays)
 def ctl(): c=rr(4); log.append(('control',rr(3),c)); st['on']=1 if c==1 else 0 if c==0 else st['on']; return 0
 def alarm(): log.append(('alarm',hex(rr(3)),rr(5),rr(6),rr(7),rr(8),hex(rr(9)))); st['h']=rr(9); st['a']=rr(3); return 0
 def cancel(): log.append(('cancel',hex(rr(3)))); return 0
@@ -25,8 +26,11 @@ W=lambda i:struct.unpack('>I',mu.mem_read(m+4*i,4))[0]
 def call(pc,r3=0,n=3000000):
     mr(1,0x80700000); mr(3,r3); mr(13,0x80380000); mu.reg_write(UC_PPC_REG_LR,0x80001000); mu.emu_start(pc,0x80001000,count=n); assert mu.reg_read(UC_PPC_REG_PC)==0x80001000,hex(mu.reg_read(UC_PPC_REG_PC))
 mu.mem_map(0xC0000000,0x1800000)
-F='magic1 magic2 cmd pad s1 s2 at1 at2 started next scan draws cur t0 icon'.split()+['al%d'%i for i in range(12)]+'control enabled send can_send periodic step wait packet opened pred size'.split()
-S_=lambda:dict(zip(F,struct.unpack('>%dI'%len(F),mu.mem_read(m,4*len(F)))))
+F='magic1 magic2 cmd pad s1 s2 at1 at2 started next scan cur t0 icon'.split()+['al%d'%i for i in range(12)]+'control enabled send can_send periodic wait packet flags pred size'.split()
+def S_():
+    s=dict(zip(F,struct.unpack('>%dI'%len(F),mu.mem_read(m,4*len(F))))); s['step']=s['flags']>>24; s['hush']=s['flags']>>8&255; return s
+word=lambda a:struct.unpack('>I',mu.mem_read(a,4))[0]
+unmuted=lambda:(word(C-4),word(S-4))==(0x9421FA00,0x9421FF80)
 def frame(): call(code)
 for i in range(37): frame()
 s=S_(); print({k:hex(s[k]) for k in('next','control','enabled','send','can_send','periodic')})
@@ -36,7 +40,7 @@ def chime(num,ticks=(3,2)):
         frame()
         if S_()['step']==2:
             for _ in range(ticks[f%2]): call(st['h'],st['a']); k+=1
-    s=S_(); return s,k
+    s=S_(); assert unmuted(),'the game stays muted'; return s,k
 def decode(b):
     T=[230,230,230,230,307,409,512,614]; p,z,o=0,127,[]
     for c in b:
@@ -44,7 +48,7 @@ def decode(b):
             d=z*(2*(n&7)+1)//8; p=max(-32768,min(32767,p-d if n&8 else p+d)); z=max(127,min(24576,z*T[n&7]>>8)); o.append(p)
     return np.array(o,float)
 s,k=chime(1); d1=b''.join(x[2] for x in pk); print('packets',len(pk),{x[:2] for x in pk},'ticks',k); print(log); print('end step',s['step'],'pred',hex(s['pred']),'size',s['size'])
-open('uni_packets.bin','wb').write(d1); a=decode(d1)
+open('uni_packets.bin','wb').write(d1); a=decode(d1); a0=a; pk0=list(pk)
 s2,_=chime(2); d2=b''.join(x[2] for x in pk); b=decode(d2); print('second chime: packets',len(pk),'same bytes',d1==d2)
 st['on']=1; s3,_=chime(3); print('speaker already on by the game:',log,'packets',len(pk)); st['on']=0
 FN[C]=lambda:(log.append(('control refused',rr(4))),-1)[1]; s4,_=chime(4); print('no remote:',log,'packets',len(pk),'step',s4['step']); FN[C]=ctl
@@ -59,15 +63,38 @@ for f,at,ln in N:
     for ff,dec,v in((f,5,1),(2*f,11,.35)):
         if ff>=2900: continue
         t=np.arange(n)/6000-at; on=(t>=0)&(t<ln); t=np.where(on,t,0); ref+=v*np.sin(2*np.pi*ff*t)*np.exp(-t*dec)*on*np.minimum(1,t*400)*np.minimum(1,np.maximum(0,ln-t)*150)
-ref*=.85*32767/abs(ref).max(); a=a[80:80+n]; print('peak',a.min(),a.max(),'end level',abs(a[-60:]).max())
+ref*=.85*32767/abs(ref).max(); a=a[160:160+n]; print('peak',a.min(),a.max(),'end level',abs(a[-60:]).max())
 for x,y in((0,500),(520,1000),(1030,1500),(1540,3000),(3000,5500)):
     H=lambda z:np.argmax(np.abs(np.fft.rfft((z[x:y]-z[x:y].mean())*np.hanning(y-x),6000))); print(x,y,'Hz approved/new',H(ref),H(a),'loudness',int(ref[x:y].std()),int(a[x:y].std()))
 w=wave.open('chime_from_code.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(6000); w.writeframes(a.astype('<i2').tobytes()); w.close()
-# the game streams its own sound (busy 2 of 3 looks) for 100 looks, then stops
-c0=[0]; first=[None]
-def busy(): c0[0]+=1; return 1 if c0[0]>100 or c0[0]%3==0 else 0
-def snd2(): first[0]=first[0] or c0[0]; return snd()
-st['on']=1; FN[CS]=busy; FN[S]=snd2; s7,_=chime(7); print('game sound first: our first packet at look',first[0],'packets',len(pk),'control calls',[x for x in log if x[0]=='control'])
+# the game plays its own sound all the time, and starts a new one (command 4: resets the decoder) in the middle
+def game(num,play=None):
+    pk.clear(); log.clear(); mu.mem_write(0xC0000000+(m+8-0x80000000),struct.pack('>I',num<<8|3)); mu.mem_write(0x80701000,b'\x77'*20)
+    k=0; during=0; got=[]; r=[]; resets=[]
+    for f in range(330):
+        frame()
+        if S_()['step']==2:
+            for _ in range((3,2)[f%2]):
+                call(st['h'],st['a']); k+=1
+                n=len(pk); mr(4,0x80701000); mr(5,20); call(S-4,0); r.append(rr(3)); during+=len(pk)-n
+                if k==play: mr(4,4); mr(5,0); call(C-4,0); resets.append(len(pk))
+        elif f>300: n=len(pk); mr(4,0x80701000); mr(5,20); call(S-4,0); got.append(len(pk)-n)
+    assert unmuted(); ours=[x for x in pk if x[2]!=b'\x77'*20]
+    return ours,during,set(r),set(got),resets
+st['on']=1; o,during,r,after,_=game(7)
+print('game sending all the time: our packets',len(o),'game packets let through',during,'the game is told',r,'after the chime each gets through',after,'same chime',b''.join(x[2] for x in o)==b''.join(x[2] for x in pk0))
+def decode_reset(o,at):
+    # the remote's own decoder, reset when the game's "play" arrives (a packet early or late, too)
+    T=[230,230,230,230,307,409,512,614]; p,z,out=0,127,[]
+    for i,x in enumerate(o):
+        if i==at: p,z=0,127
+        for c in x[2]:
+            for n in(c>>4,c&15):
+                d=z*(2*(n&7)+1)//8; p=max(-32768,min(32767,p-d if n&8 else p+d)); z=max(127,min(24576,z*T[n&7]>>8)); out.append(p)
+    return np.array(out,float)
+o,during,r,after,rs=game(11,play=60)
+for late in(0,1,2,3): q=decode_reset(o,rs[0]+late); lo=(rs[0]+4)*40; print('a new game sound mid-chime, taken by the remote',late,'packets later: rest of the chime right %.4f'%np.corrcoef(q[lo:lo+2500],a0[lo:lo+2500])[0,1],'level %.3f'%(q[lo:lo+2500].std()/a0[lo:lo+2500].std()))
+st['on']=0
 FN[CS]=lambda:1; FN[S]=snd; cnt=[0]; mx=[0]
 def tally(u,a,s,_): cnt[0]+=1
 h=mu.hook_add(UC_HOOK_CODE,tally,begin=0x80001800,end=0x80003000)

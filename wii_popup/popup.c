@@ -22,7 +22,7 @@ typedef unsigned short u16;
 
 #define VI_VTR    (*(volatile unsigned short *)0xCC002000)
 #define VI_HSW    (*(volatile unsigned short *)0xCC002048)
-#define SCAN_FROM 0x80004000u
+                                 /* (the search starts at 0x80004000: entry.S) */
 #define SCAN_TO   0x80900000u
 #define SCAN_STEP 0x40000u       /* bytes searched per call until found */
 #define TB_SEC    60750000u      /* time base ticks a second */
@@ -38,8 +38,7 @@ enum { NONE, LOADING, READY, TROPHY };
 
 #define NOTES     6              /* resonators in the chime */
 #define PACKET    40             /* samples in one packet to the remote: 1/150 s */
-#define LEAD      2              /* silent packets first: settles the remote's decoder */
-#define LISTEN    16             /* turns with nobody else sending, before we start */
+#define LEAD      4              /* silent packets first (as many as entry.S asks for) */
 #define PACKETS   150            /* the chime, with a little silence at the end */
 
 /* chime steps */
@@ -47,14 +46,16 @@ enum { QUIET, OPENING, SENDING, DONE };
 
 typedef s32 (*fn_control)(s32 remote, u32 command, void *callback);
 typedef s32 (*fn_remote)(s32 remote);
-typedef s32 (*fn_send)(s32 remote, const void *data, u32 bytes);
 typedef void (*fn_alarm)(void *alarm, u32 unused, u32 start_hi, u32 start_lo, u32 every_hi, u32 every_lo, void *handler);
 
 struct chime {
 	u32 alarm[12];               /* the game's OSAlarm; first, so the handler finds the rest */
 	u32 control, enabled, send, can_send, periodic;   /* the game's functions; 0 = not found */
-	u32 step, wait, packet;      /* (wait: also counts late packets) */
-	u32 opened;                  /* we turned the speaker on, so we turn it off */
+	u32 wait, packet;            /* (wait: also counts late packets) */
+	u8 step;
+	u8 opened;                   /* we turned the speaker on, so we turn it off */
+	u8 hush;                     /* silent packets to send: the remote's decoder starts afresh (entry.S sets it) */
+	u8 spare;
 	s32 pred;
 	u32 size;                    /* what the remote's decoder has */
 	s32 y[NOTES][2];
@@ -74,7 +75,6 @@ struct data {
 	u32 started;                 /* entry.S: instruction cache cleared */
 	u32 next;                    /* address of the game's "next picture" variable; 0 = not found yet */
 	u32 scan;                    /* where the search has got to */
-	u32 draws;                   /* pictures drawn into (for tests) */
 	u32 cur;                     /* command being shown */
 	u32 t0;                      /* time base when it started */
 	u32 icon;                    /* NONE when it has finished */
@@ -87,7 +87,7 @@ struct data {
 };
 
 /* the function that a is in or after: back to its first instruction */
-static u32 before(u32 a, u32 first)
+static __attribute__((noinline)) u32 before(u32 a, u32 first)
 {
 	u32 i;
 	for (i = 0; i < 64; i++)
@@ -101,21 +101,21 @@ static u32 before(u32 a, u32 first)
  *   lis rN,hi / addi rN,rN,lo / stw rM,off(rN)   */
 static void find_next(struct data *d)
 {
-	const u32 *p = (const u32 *)(d->scan ? d->scan : SCAN_FROM), *e = p + SCAN_STEP / 4;
+	const u32 *p = (const u32 *)d->scan, *e = p + SCAN_STEP / 4;
 	struct chime *c = &d->ch;
-	for (; p < e; p++) {
+	do {
 		s32 i;
-		u32 base = 0, have = 0;
+		u32 base = 0, have = 0, two = p[1] + p[2], three = two + p[3];   /* (sums: shorter than comparing each) */
 		/* the remote's functions: WPADControlSpeaker (just before the next one),
 		 * WPADSendStreamData, OSSetPeriodicAlarm */
 		if (p[0] == 0x9421FA00u && p[1] == 0x7C0802A6u && !c->send)
 			c->enabled = before(c->control = (u32)p, 0x9421FFF0u);   /* WPADIsSpeakerEnabled */
-		if (p[0] == 0x57861E38u && p[1] == 0x38600018u && p[2] == 0x38E00015u)
+		if (p[0] == 0x57861E38u && two == 0x7140002Du)   /* 38600018 38E00015 */
 			c->can_send = before(c->send = before((u32)p, 0x9421FF80u), 0x9421FFE0u);   /* WPADCanSendStreamData */
-		if (p[0] == 0x93FA001Cu && p[1] == 0x7C7F1B78u && p[2] == 0x7F64DB78u && p[3] == 0x7F83E378u)
+		if (p[0] == 0x93FA001Cu && three == 0x7B67DA68u)   /* 7C7F1B78 7F64DB78 7F83E378 */
 			c->periodic = (u32)(p - 12);
-		if (p[0] != 0x7CE33B78u || p[1] != 0x38870034u || p[2] != 0x38A70038u || p[3] != 0x38C7004Cu)
-			continue;
+		if (p[0] != 0x7CE33B78u || three != 0xA9F500B8u)   /* 38870034 38A70038 38C7004C */
+			continue;                /* (to the while) */
 		for (i = -8; i < 0; i++) {
 			u32 w = p[i];
 			if ((w >> 16) == 0x3CE0) {                       /* lis r7 */
@@ -128,7 +128,7 @@ static void find_next(struct data *d)
 				break;
 			}
 		}
-	}
+	} while (++p < e);
 	d->scan = (u32)e;
 }
 
@@ -146,23 +146,40 @@ static u32 now(void)
  * they're sent from a timer of the game's, 150 a second, as the HOME menu does.
  * The notes are made here, by decaying resonators: a recording wouldn't fit. */
 
+/* how far from the data the timer and the two hooks are (negative; link.ld) */
+extern char tick_at[], send_hook_at[], control_hook_at[];
+
+/* While the chime plays, the game's own remote sounds are muted: two senders at once crackle.
+ * The first instruction of its send and control functions becomes a branch to entry.S. The
+ * game's packets are taken as sent, so its sound goes on, unheard. Its commands go through. */
+extern s32 send_over(s32 remote, const void *data, u32 bytes, u32 from);   /* the game's send, past the branch */
+
+/* puts the branch in, or the function's own instruction back */
+static __attribute__((noinline)) void flip(u32 at, u32 first, u32 hook)
+{
+	*(volatile u32 *)at ^= first ^ (0x48000000u | ((hook - at) & 0x3FFFFFCu));
+	__asm__ volatile("dcbst 0,%0; sync; icbi 0,%0; isync" : : "r"(at) : "memory");
+}
+
+static __attribute__((noinline)) void mute(struct data *d)
+{
+	flip(d->ch.send, 0x9421FF80u, (u32)d + (u32)send_hook_at);
+	flip(d->ch.control, 0x9421FA00u, (u32)d + (u32)control_hook_at);
+}
+
 /* the timer: runs in an interrupt, so no floating point */
-static void chime_tick(struct chime *c)
+void chime_tick(struct chime *c)
 {
 	const struct note *t = ((struct data *)((u8 *)c - __builtin_offsetof(struct data, ch)))->note;
 	u8 out[PACKET / 2];
-	s32 i, j, n = (s32)c->packet - LEAD - LISTEN;
+	s32 i, j, n = (s32)c->packet - LEAD;
 	u32 acc = 0;
 
 	if (c->step != SENDING)
 		return;
-	i = ((fn_remote)c->can_send)(0);
-	if (!i && n < -LEAD)
-		c->packet = 0;                          /* the game is playing a sound: wait for its end */
-	if (!i || n < -LEAD) {
-		c->packet += i;
+	if (!((fn_remote)c->can_send)(0)) {
 		if (++c->wait > 600)
-			c->step = DONE;                 /* 4 seconds: remote gone, or still in use */
+			c->step = DONE;                 /* 4 seconds: remote gone */
 		return;
 	}
 	for (j = 0; j < NOTES; j++)
@@ -184,6 +201,10 @@ static void chime_tick(struct chime *c)
 			c->y[j][1] = a;
 		}
 		/* Yamaha ADPCM, keeping step with the remote's decoder */
+		if (c->hush) {
+			s = c->pred = 0;
+			size = 127;
+		}
 		s -= c->pred;
 		m = (u32)(s < 0 ? -s : s) * 4 / size;
 		if (m > 7)
@@ -195,7 +216,7 @@ static void chime_tick(struct chime *c)
 			j = -j;
 		}
 		c->pred += j;
-		size = size * (m < 4 ? 230 : 512 * (m - 1) / 5) >> 8;   /* 307, 409, 512, 614 */
+		size = size * (m < 4 ? 230 : m * 102 + (m >> 1) - 103) >> 8;   /* 307, 409, 512, 614 */
 		if (size < 127)
 			size = 127;
 		if (size > 24576)
@@ -204,12 +225,12 @@ static void chime_tick(struct chime *c)
 		acc = acc << 4 | code;
 		out[i >> 1] = (u8)acc;                   /* first sample in the high half */
 	}
-	((fn_send)c->send)(0, out, sizeof out);
-	if (++c->packet >= LISTEN + LEAD + PACKETS)
+	if (c->hush)
+		c->hush--;
+	send_over(0, out, sizeof out, c->send + 4);
+	if (++c->packet >= LEAD + PACKETS)
 		c->step = DONE;
 }
-
-extern struct data state;       /* (their addresses as linked, from 0: only for the distance) */
 
 /* once a frame: turns the speaker on, starts the timer, and puts all back after */
 static void chime_frame(struct data *d)
@@ -229,19 +250,20 @@ static void chime_frame(struct data *d)
 				c->wait = 12;            /* the remote hasn't answered yet: look again */
 				if (++c->packet > 90)
 					c->step = QUIET; /* no remote */
-			} else if (c->opened)
-				control(0, 4, 0);        /* play */
+			} else {
+				mute(d);
+				control(0, 4, 0);        /* play: the remote's decoder starts afresh */
+			}
 		} else if (w == 16) {
 			c->packet = c->wait = 0;
-			c->pred = 0;
-			c->size = 127;
 			c->step = SENDING;
 			((fn_alarm)c->periodic)(c, 0, 0, 0, 0, TB_SEC / 150,
-			                        (u8 *)d + ((u32)chime_tick - (u32)&state));
+			                        (u8 *)d + (u32)tick_at);
 		}
 	} else if (c->step == DONE) {
 		/* OSCancelAlarm: the next function; newer games pad to 16 bytes */
 		((void (*)(void *))(c->periodic + (*(u32 *)(c->periodic + 0x84) ? 0x84 : 0x90)))(c);
+		mute(d);                         /* the game's sounds are heard again */
 		if (c->opened)
 			control(0, 0, 0);                /* off */
 		c->step = QUIET;
@@ -288,7 +310,7 @@ void popup_frame(struct data *d)
 	}
 	chime_frame(d);
 	t = now() - d->t0;
-	if (t >= (d->icon == LOADING ? LOAD_MAX : SHOW))
+	if (t >> 16 >= (d->icon == LOADING ? LOAD_MAX >> 16 : SHOW >> 16))
 		d->icon = NONE;
 	if (!d->icon)
 		return;
@@ -342,5 +364,4 @@ void popup_frame(struct data *d)
 			}
 		}
 	}
-	d->draws++;
 }

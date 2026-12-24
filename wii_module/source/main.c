@@ -296,7 +296,31 @@ static u32 esp_present = 0;   /* set after a successful IDENTIFY round-trip */
  * offsets (MEM1 = 0x00000000.. or 0x80000000..). ESP32 sends them
  * big-endian, which matches our (big-endian) Starlet, so no byte swap.
  * ------------------------------------------------------------------------ */
+#if RA_LINK_NET
+/* One block of memory: first what the game's reads need, then the frame records (rs_buf), which get all the
+ * rest. The reads are either the read plan (ra_plan.h: the nodes, then their values), or, for the few games
+ * that can't have one, a list of byte addresses with their values in this and the last record. */
+#include "ra_plan.h"
+#include "gap_map.h"
+#define RP_MAX_NODES  4700u   /* pc_app/wiira.py: PLAN_MAX. The largest set needs 4672 */
+#define RP_NODE_BYTES (sizeof(rp_node_t) + sizeof(unsigned int))
+#define RA_FLAT_BYTES (RA_MAX_WATCH_ADDRS * 6u)
+#define RA_ARENA      (RP_MAX_NODES * RP_NODE_BYTES + 36u * 1024u)   /* (never under 36 KB of records) */
+static union {
+	rp_node_t node[RA_ARENA / sizeof(rp_node_t)];
+	u32       addr[RA_MAX_WATCH_ADDRS];
+	u8        b[RA_ARENA];
+} ra_arena __attribute__((aligned(32)));
+#define ra_watchlist  ra_arena.addr
+#define rs_prev       (ra_arena.b + RA_MAX_WATCH_ADDRS * 4u)
+#define rs_cur        (ra_arena.b + RA_MAX_WATCH_ADDRS * 5u)
+#define rp_val        ((unsigned int *)(void *)(ra_arena.node + rp_nodes))
+static u32 rp_nodes;      /* nodes the block is laid out for (rp_count, or more while it's fetched) */
+static u32 rp_count;      /* nodes of the plan in use (0 = the address list) */
+static u32 rp_crc;        /* the app's number for it */
+#else
 static u32 ra_watchlist[RA_MAX_WATCH_ADDRS] __attribute__((aligned(32)));
+#endif
 static u16 ra_watchlist_count = 0;
 
 /* Receive buffer sized for the maximum possible chunk response:
@@ -306,6 +330,7 @@ static u16 ra_watchlist_count = 0;
 static u8  ra_chunk_rx_buf[6 + 6 + 8 + RA_WATCHLIST_CHUNK_ADDRS * 4 + 4]
                           __attribute__((aligned(32)));
 
+#if !RA_LINK_NET
 /* ------------------------------------------------------------------------
  * Phase C chain descriptor table + per-frame walk state. Fetched once per
  * game via RA_CMD_GET_CHAIN_CHUNK (after the watchlist); node semantics in
@@ -350,6 +375,8 @@ static u8  ra_chain_have_prev = 0;
 static u16 ra_chain_dp_node[RA_MAX_DP_PARENTS];        /* dp parent node index */
 static u8  ra_chain_dp_kind[RA_MAX_DP_PARENTS];        /* RA_CN_DP_DELTA/PRIOR */
 static u16 ra_chain_dp_count = 0;
+
+#endif
 
 /* USB: how long a blocking exchange may take before it is left in flight
  * (the next exchange resumes it). The chunk replies are ~4 KB = ~5 ms of
@@ -431,6 +458,10 @@ u32 ra_dbg_u16_dec(u8 *dst, u16 v)
  * messages (chain/watchlist fetch aborts, CRC mismatches) call this directly
  * so field errors stay visible in release builds. The cost (ra_sleep(10) +
  * one EXI write + INT wait) is only paid when something already went wrong. */
+#if RA_LINK_NET
+static void rw_note(u32 kind, u32 t0);
+#define RW_OTHER 2
+#endif
 void ra_debug_send_always(const u8 *msg, u8 msg_len)
 {
 	/* Largest packet: 4 hdr + 1 len + 255 msg = 260 bytes. */
@@ -452,8 +483,17 @@ void ra_debug_send_always(const u8 *msg, u8 msg_len)
 #if RA_LINK_USB
 	/* USB: the ESP answers every request (the ACK is read and dropped), so
 	 * the request/reply alternation needs no settle sleep or INT wait. */
+#if RA_LINK_NET
+	{
+		u32 _w = vi_read_hw_timer();
+		if (ra_usb_xfer(buf, total, NULL, 0, 0, RA_INT_TIMEOUT_MS) < 0)
+			g_to_dbg++;
+		rw_note(RW_OTHER, _w);
+	}
+#else
 	if (ra_usb_xfer(buf, total, NULL, 0, 0, RA_INT_TIMEOUT_MS) < 0)
 		g_to_dbg++;
+#endif
 	return;
 #endif
 
@@ -826,6 +866,10 @@ static s32 ra_fetch_watchlist_chunk_once(u16 chunk_index)
 		              + sizeof(ra_watchlist_chunk_t);
 		for (i = 0; i < chunk.addr_count
 		            && ra_watchlist_count < RA_MAX_WATCH_ADDRS; i++) {
+#if RA_LINK_NET
+			if (rp_count)
+				break;   /* (the plan is where the list would go) */
+#endif
 			u32 a;
 			memcpy(&a, src + i * 4, sizeof(a));
 			ra_watchlist[ra_watchlist_count++] = a;
@@ -891,6 +935,7 @@ static s32 ra_fetch_watchlist(void)
 
 static u8 ra_read_ppc_byte(u32 addr);   /* defined below (snapshot section) */
 
+#if !RA_LINK_NET
 static u32 ra_chain_xform(u32 v, u8 psize)
 {
 	if (psize == RA_CN_SZ_32)    return v;
@@ -921,6 +966,8 @@ static u32 ra_chain_combine(u32 pv, u32 o, u8 op)
 	if (op == RA_CN_OP_SUB_ACC)    return pv - o;
 	return 0;
 }
+
+#endif
 
 /* Upper bound (exclusive) of the MEM2 the GAME can own — shared by both read
  * guards (ra_chain_addr_ok for the Phase C walk, ra_read_ppc_byte for the flat
@@ -962,6 +1009,7 @@ static void ra_mem2_bound_refresh(void)
 		ra_mem2_safe_hi = RA_MEM2_SAFE_HI_DEFAULT;
 }
 
+#if !RA_LINK_NET
 /* Same MEM1/MEM2 guard as the ESP collect: a wild deref can hang the
  * Starlet thread (SVC data abort — [[project_vi_probe_crashed_kernel]]). */
 static int ra_chain_addr_ok(u32 addr, u8 w)
@@ -1225,6 +1273,8 @@ static void ra_fetch_chain_table(void)
 		ra_debug_send(m, (u8)o);
 	}
 }
+
+#endif /* !RA_LINK_NET */
 
 /* ------------------------------------------------------------------------
  * SNAPSHOT / ADDR_RESPONSE state machine — reconstruction 2026-06-01.
@@ -1507,6 +1557,7 @@ static void ra_parse_response(const u8 *buf)
 		return;
 	}
 
+#if !RA_LINK_NET   /* (the PC app never asks) */
 	if (resp.event_type == RA_EVT_ADDR_QUERY) {
 		ra_addr_query_t aq;
 		memcpy(&aq, buf + sizeof(resp), sizeof(aq));
@@ -1535,7 +1586,9 @@ static void ra_parse_response(const u8 *buf)
 			}
 		}
 	}
-	else if (resp.event_type == RA_EVT_WATCHLIST_APPEND) {
+	else
+#endif
+	if (resp.event_type == RA_EVT_WATCHLIST_APPEND) {
 		/* Phase D2 (v0.26.0): apply iff seq == ra_wl_seq+1. A stale
 		 * duplicate (seq <= ours) or a gap (seq > ours+1) is silently
 		 * dropped — the ESP redelivers the right mutation based on the
@@ -1639,6 +1692,7 @@ static void ra_parse_response(const u8 *buf)
  * the ESP's INT assertion (signaling it has armed the response), read the
  * response. Length is natural — no canonical padding, response lands at
  * tx_buf[0] on ESP side. */
+#if !RA_LINK_NET   /* (the Wi-Fi build streams: see below) */
 static s32 ra_send_snapshot(void)
 {
 	ra_gc_header_t        *hdr;
@@ -1833,6 +1887,8 @@ static s32 ra_snap_collect(void)
 }
 #endif
 
+#endif /* !RA_LINK_NET */
+
 #if RA_LINK_NET
 /* ---- RA-WiiFi frame stream (the app answered "RDY2") ----------------------
  * Every fire records the watched bytes in rs_buf, whether or not the link is
@@ -1847,22 +1903,64 @@ static s32 ra_snap_collect(void)
 #define RS_FULL       0
 #define RS_DELTA      1
 #define RS_SAME       2
-#define RS_BUF_SIZE   (40u * 1024u)
+#define RS_PLAN_FULL  3       /* read plan: every value (ra_plan.h says how) */
+#define RS_PLAN       4       /* read plan: the values that changed */
+#define RS_PLAN_PART  5       /* read plan: some of a frame's values, the rest follow */
+#define RS_STATS      6       /* now and then: how the recording goes */
+#define RS_FIRST      0x80    /* read plan: the first record of its frame */
 #define RS_BATCH_HDR  10u   /* u32 stream id, u32 first record, u16 records */
 
-static u8  rs_buf[RS_BUF_SIZE];
-static u32 rs_len;                       /* bytes of records not yet confirmed */
+static u8 *rs_buf = ra_arena.b + RA_FLAT_BYTES;
+static u32 rs_buf_size = RA_ARENA - RA_FLAT_BYTES;
+/* rs_buf is a ring, but no record is split: when one doesn't fit at the end any more, the records go on at
+ * the start, and rs_wrap says where they stopped (0 = they didn't). */
+#define RS_REC_ROOM   4200u              /* what one record of a plan frame may need (rp_capture) */
+static u32 rs_head, rs_tail, rs_wrap;    /* where the next record goes; the oldest one */
 static u32 rs_count;                     /* records in rs_buf */
 static u32 rs_first_seq = 1;             /* number of the first one */
-static u32 rs_sent_len, rs_sent_count;   /* the batch in flight (0 = none) */
-static u8  rs_prev[RA_MAX_WATCH_ADDRS];  /* values of the last record */
-static u8  rs_cur[RA_MAX_WATCH_ADDRS];
+static u32 rs_sent_count;                /* records of the batch in flight (0 = none) */
+static u32 rs_peak, rs_bytes;            /* fullest it has been, and bytes recorded, since the last RS_STATS */
 static u16 rs_prev_count, rs_prev_wl;
 static u8  rs_prev_ok, rs_force_full = 1;
 static u8  rs_on;                        /* the app takes batches */
 static u32 rs_id;                        /* this run's stream id (never 0) */
 static u32 rs_hello_seen;
 static u32 rs_lost;                      /* records dropped because the buffer was full */
+static u8  rp_fetch;                     /* the app has another plan (ra_plan.h): get it first */
+
+/* With a read plan the recording has a thread of its own (rec_thread), so that a Wi-Fi call that takes long
+ * doesn't cost frames. Both threads take this lock (a queue holding one message) before they touch the
+ * records, the plan or its values, and never wait for anything else while they have it. */
+static s32 rs_lock_q = -1;
+static u8  rec_ok;                       /* that thread runs */
+
+static void rs_lock(void)
+{
+	u32 msg;
+	if (rs_lock_q >= 0)
+		os_message_queue_receive(rs_lock_q, &msg, 0);
+}
+
+static void rs_unlock(void)
+{
+	if (rs_lock_q >= 0)
+		os_message_queue_send(rs_lock_q, 1, 0);
+}
+
+/* What the link's thread waited for, the longest of each since the last RS_STATS (us). */
+#define RW_SEND  0
+#define RW_REPLY 1
+#define RW_OTHER 2    /* messages, new connections, the list */
+#define RW_ICONS 3
+static u32 rw_max[4];
+static u32 rec_gap_max;                  /* longest time between two frames recorded (us) */
+
+static void rw_note(u32 kind, u32 t0)
+{
+	u32 us = vi_ticks_to_us(vi_read_hw_timer() - t0);
+	if (us > rw_max[kind])
+		rw_max[kind] = us;
+}
 
 static void rs_put32(u8 *p, u32 v)
 {
@@ -1874,29 +1972,82 @@ static u32 rs_rec_len(u32 off)
 	return 2u + (((u32)rs_buf[off] << 8) | rs_buf[off + 1]);
 }
 
-/* Drop the first n records (the app has them). No memmove in this libc. */
+static u32 rs_next(u32 off)
+{
+	off += rs_rec_len(off);
+	return (rs_wrap && off == rs_wrap) ? 0 : off;
+}
+
+static u32 rs_used(void)
+{
+	return rs_wrap ? rs_wrap - rs_tail + rs_head : rs_head - rs_tail;
+}
+
+/* Room for a record of so many bytes at rs_head (moved to the start if need be)? */
+static int rs_fit(u32 need)
+{
+	if (!rs_count)
+		rs_head = rs_tail = rs_wrap = 0;
+	if (rs_wrap)
+		return rs_tail - rs_head > need;
+	if (rs_buf_size - rs_head > need)
+		return 1;
+	if (rs_tail <= need)
+		return 0;
+	rs_wrap = rs_head;
+	rs_head = 0;
+	return 1;
+}
+
+/* Drop the first n records (the app has them). */
 static void rs_drop_front(u32 n)
 {
-	u32 off = 0, i;
 	if (n > rs_count)
 		n = rs_count;
-	for (i = 0; i < n; i++)
-		off += rs_rec_len(off);
-	for (i = 0; i + off < rs_len; i++)
-		rs_buf[i] = rs_buf[i + off];
-	rs_len -= off;
-	rs_count -= n;
 	rs_first_seq += n;
+	rs_count -= n;
+	while (n--) {
+		rs_tail += rs_rec_len(rs_tail);
+		if (rs_wrap && rs_tail == rs_wrap)
+			rs_tail = rs_wrap = 0;
+	}
 }
 
 /* Drop every record not in flight; the next one is a full record. Their
  * numbers are used again: the app never saw them. */
 static void rs_drop_unsent(void)
 {
+	u32 off = rs_tail, i;
 	rs_lost += rs_count - rs_sent_count;
-	rs_len = rs_sent_len;
+	for (i = 0; i < rs_sent_count; i++) {
+		off += rs_rec_len(off);
+		if (rs_wrap && off == rs_wrap && i + 1u < rs_sent_count)
+			off = 0;
+	}
+	if (rs_wrap && off >= rs_tail)
+		rs_wrap = 0;                     /* (what's left ends before the wrap) */
+	rs_head = off;
 	rs_count = rs_sent_count;
 	rs_force_full = 1;
+}
+
+/* Lay the block out for a plan of this many nodes (0 = the address list). Drops the records. */
+static void rs_layout(u32 nodes)
+{
+	u32 used = nodes ? nodes * RP_NODE_BYTES : RA_FLAT_BYTES;
+	rp_nodes = nodes;
+	rp_count = 0;
+	ra_watchlist_count = 0;
+	rs_lost += rs_count;
+	rs_count = 0;
+	rs_sent_count = 0;   /* (nothing is in flight: the connection is new) */
+	rs_force_full = 1;
+	rs_prev_ok = 0;
+	rs_buf = ra_gap_memory(&rs_buf_size);    /* 388 KB, about 20 s of Mario Kart */
+	if (!rs_buf) {
+		rs_buf = ra_arena.b + used;      /* or what the reads leave over */
+		rs_buf_size = RA_ARENA - used;
+	}
 }
 
 /* After every hello: does the app take batches, and which records has it? */
@@ -1906,27 +2057,229 @@ static void rs_check_peer(void)
 	if (gen == rs_hello_seen)
 		return;
 	rs_hello_seen = gen;
+	rs_lock();
 	if (!rs_id)
 		rs_id = vi_read_hw_timer() | 1u;
 	rs_on = (u8)stream;
-	rs_sent_len = rs_sent_count = 0;   /* a new connection: nothing is in flight on it */
-	if (!stream)
+	rs_sent_count = 0;   /* a new connection: nothing is in flight on it */
+	if (!stream) {
+		rs_unlock();
 		return;
+	}
+	{
+		u32 crc, want = ra_net_plan(&crc);
+		rp_fetch = (u8)(want && (want != rp_count || crc != rp_crc));
+		if (!want && rp_count) {       /* the address list instead: the app sends it when it sees none */
+			rs_layout(0);
+		}
+	}
 	if (id == rs_id && last + 1u >= rs_first_seq && last < rs_first_seq + rs_count) {
 		rs_drop_front(last + 1u - rs_first_seq);   /* the rest follow on from what it has */
 	} else {
 		rs_lost += rs_count;                       /* it can't use them: start over */
-		rs_len = rs_count = 0;
+		rs_count = 0;
 		rs_force_full = 1;
 	}
+	rs_unlock();
 }
 
-static void rs_capture(void)
+/* ---- the read plan (ra_plan.h) ---- */
+static u32 rp_full_len;                  /* how long the last full record was */
+static u32 rp_us, rp_us_max, rp_frames, rp_last_frame, rp_missed;   /* for RS_STATS */
+
+/* Memory as rcheevos wants it: the byte at the lowest address in bits 0-7. Outside the game's memory: 0. */
+static u32 rp_read(u32 a, u32 w)
+{
+	u32 v = 0, k;
+	if (w == 4 && !(a & 3u) &&
+	    (a <= 0x017FFFFCu || (a >= 0x10000000u && a <= RA_MEM2_SAFE_HI - 4u)))
+		return rp_xform(*(volatile u32 *)a, 17);
+	for (k = 0; k < w; k++)
+		v |= (u32)ra_read_ppc_byte(a + k) << (8u * k);
+	return v;
+}
+
+/* Get the plan from the app. 0 = it's in place. */
+static s32 rp_get_plan(u32 want, u32 crc)
+{
+	struct __attribute__((packed)) {
+		ra_gc_header_t        hdr;
+		ra_chain_chunk_req_t  req;
+	} tx;
+	const u32 PAD = sizeof(ra_gc_header_t) + sizeof(ra_chain_chunk_req_t);
+	const u8 *d = ra_chunk_rx_buf + PAD + sizeof(ra_esp_header_t);
+	u32 base = 0, i, n, got, sum;
+	u16 idx = 0, att = 0;
+
+	if (!want || want > RP_MAX_NODES)
+		return -1;
+	rs_lock();             /* (not while a frame is being recorded with the old one) */
+	rs_layout(want);
+	rs_unlock();
+	while (base < want) {
+		if (att++ >= 5)
+			return -2;
+		tx.hdr.magic       = RA_MAGIC_GC_TO_ESP;
+		tx.hdr.command     = RA_CMD_GET_CHAIN_CHUNK;
+		tx.hdr.payload_len = sizeof(ra_chain_chunk_req_t);
+		tx.req.chunk_index = idx;
+		memset(ra_chunk_rx_buf, 0, sizeof(ra_chunk_rx_buf));
+		if (ra_send_phase_b(&tx, sizeof(tx), ra_chunk_rx_buf, sizeof(ra_chunk_rx_buf)) < 0)
+			continue;
+		n = ((u32)d[2] << 8) | d[3];
+		if (ra_chunk_rx_buf[PAD] != RA_MAGIC_ESP_TO_GC || (((u32)d[0] << 8) | d[1]) != idx ||
+		    (((u32)d[4] << 8) | d[5]) != want || !n || n > RA_CHAIN_CHUNK_NODES || base + n > want)
+			continue;
+		i = sizeof(ra_esp_header_t) + sizeof(ra_chain_chunk_t) + n * 8u;
+		memcpy(&got, ra_chunk_rx_buf + PAD + i, 4);
+		sum = ra_crc32(ra_chunk_rx_buf + PAD, i);
+		if (got != sum)
+			continue;
+		memcpy(&ra_arena.node[base], d + sizeof(ra_chain_chunk_t), n * 8u);
+		base += n;
+		idx++;
+		att = 0;
+	}
+	for (i = 0; i < want; i++)
+		if (!rp_node_ok(ra_arena.node, i, want))
+			return -3;
+	memset(rp_val, 0, want * 4u);
+	rs_lock();
+	rp_count = want;
+	rp_crc = crc;
+	rp_full_len = 0;
+	rs_unlock();
+	return 0;
+}
+
+static void rs_open(u32 frame)
+{
+	rs_put32(rs_buf + rs_head + 3, frame);
+	rs_head += 7;
+}
+
+static void rs_close(u32 start, u8 kind)
+{
+	u32 n = rs_head - start - 2u;
+	rs_buf[start]     = (u8)(n >> 8);
+	rs_buf[start + 1] = (u8)n;
+	rs_buf[start + 2] = kind;
+	rs_count++;
+	rs_bytes += n + 2u;
+}
+
+/* One frame: walk the plan, reading the memory it names, and record what changed. */
+static __attribute__((noinline)) void rp_capture(u32 frame)
+{
+	const rp_node_t *n = ra_arena.node;
+	unsigned int *val = rp_val;
+	const u32 count0 = rs_count;
+	u32 head0, wrap0, i, k, w, v, old, op, skip = 0, start, t0 = vi_read_hw_timer(), len = 0;
+	const u8 full = (u8)(rs_force_full || !rs_prev_ok || rs_prev_wl != ra_wl_seq);
+	u8 first = RS_FIRST;
+
+	i = rs_fit(RS_REC_ROOM);
+	head0 = rs_head;
+	wrap0 = rs_wrap;
+	if (!i || (full && rs_buf_size - rs_used() < rp_full_len + 3u * RS_REC_ROOM && rs_count))
+		goto lost;
+	start = rs_head;
+	rs_open(frame);
+	for (i = 0; i < rp_count; i++, n++) {
+		op = RP_OP(n->op);
+		old = val[i];
+		if (op == RP_READ) {
+			w = RP_WIDTH(n->op);
+			v = rp_read(n->operand + (n->parent == RP_NONE ? 0u : rp_edge(n, val)), w);
+		} else {
+			w = 4;
+			v = rp_calc(i, n, val);
+			if (!full || !RP_SHIPS(n->op, 1)) {
+				val[i] = v;
+				continue;
+			}
+		}
+		val[i] = v;
+		if (v == (full ? 0u : old)) {
+			skip++;
+			continue;
+		}
+		while (skip >= 255u) {
+			rs_buf[rs_head++] = 255;
+			skip -= 255u;
+		}
+		rs_buf[rs_head++] = (u8)skip;
+		skip = 0;
+		for (k = 0; k < w; k++, v >>= 8)
+			rs_buf[rs_head++] = (u8)v;
+		if (rs_head - start > 4000u) {     /* (a request holds 8 KB) */
+			len += rs_head - start;
+			rs_close(start, (u8)(RS_PLAN_PART | first));
+			first = 0;
+			if (!rs_fit(RS_REC_ROOM))
+				goto lost;
+			start = rs_head;
+			rs_open(frame);
+		}
+	}
+	rs_close(start, (u8)((full ? RS_PLAN_FULL : RS_PLAN) | first));
+	rs_prev_ok = 1;
+	rs_prev_wl = ra_wl_seq;
+	rs_force_full = 0;
+	if (full)
+		rp_full_len = len + rs_head - start;
+
+	v = vi_ticks_to_us(vi_read_hw_timer() - t0);
+	rp_us += v;
+	if (v > rp_us_max)
+		rp_us_max = v;
+	if (rp_last_frame && frame - rp_last_frame > 1u && frame - rp_last_frame < 1000u)
+		rp_missed += frame - rp_last_frame - 1u;
+	rp_last_frame = frame;
+	i = rs_used();
+	if (i > rs_peak)
+		rs_peak = i;
+	if (++rp_frames >= 1800u && rs_fit(RS_REC_ROOM)) {
+		start = rs_head;
+		rs_open(frame);
+		rs_put32(rs_buf + rs_head, rp_us / rp_frames);
+		rs_put32(rs_buf + rs_head + 4, rp_us_max);
+		rs_put32(rs_buf + rs_head + 8, rp_missed);
+		rs_put32(rs_buf + rs_head + 12, rs_lost);
+		rs_put32(rs_buf + rs_head + 16, rec_gap_max);
+		rs_head += 20;
+		for (i = 0; i < 4u; i++, rs_head += 4) {
+			rs_put32(rs_buf + rs_head, rw_max[i]);
+			rw_max[i] = 0;
+		}
+		rs_put32(rs_buf + rs_head, rs_buf_size);
+		rs_put32(rs_buf + rs_head + 4, rs_peak);
+		rs_put32(rs_buf + rs_head + 8, rs_bytes / rp_frames);
+		rs_head += 12;
+		rs_peak = rs_bytes = 0;
+		rs_close(start, RS_STATS);
+		rec_gap_max = 0;
+		rp_us = rp_us_max = rp_frames = rp_missed = 0;
+	}
+	return;
+
+lost:	/* no room: the link has been slow or gone for seconds. Keep what's recorded, and go on with a
+	 * full record once there's room for one */
+	rs_head = head0;
+	rs_wrap = wrap0;
+	rs_count = count0;
+	rs_force_full = 1;
+	rs_lost++;
+}
+
+static void rs_capture(u32 frame)
 {
 	u16 count = ra_watchlist_count, i;
-	u32 frame, need, nb, nchg = 0, off, j;
+	u32 need, nb, nchg = 0, off, j;
 	u8 kind, *p;
 
+	if (rp_fetch)
+		return;   /* no plan yet */
 	if (!rs_id)
 		rs_id = vi_read_hw_timer() | 1u;
 	{   /* MEM2 read bound from the OS global (as ra_send_snapshot does) */
@@ -1935,15 +2288,20 @@ static void rs_capture(void)
 			ra_mem2_bound_refresh();
 	}
 	++ra_frame_counter;
-	frame = (ra_game_frame != 0) ? ra_game_frame : ra_frame_counter;
+	if (!frame)
+		frame = ra_frame_counter;
 	{	/* The game's processor changes memory behind this one's cache. Reading 32 KB
 		 * of our own (twice the cache) makes it drop its old copies, the normal way:
 		 * a short watchlist wouldn't push them out by itself. About 0.25 ms. */
 		static volatile u32 sink;
 		u32 k, sum = 0;
 		for (k = 0; k < 0x8000u; k += 32u)
-			sum += rs_buf[k];
+			sum += ra_arena.b[k];
 		sink = sum;
+	}
+	if (rp_count) {
+		rp_capture(frame);
+		return;
 	}
 	for (i = 0; i < count; i++)
 		rs_cur[i] = ra_read_ppc_byte(ra_watchlist[i]);
@@ -1958,15 +2316,15 @@ static void rs_capture(void)
 		kind = nchg ? RS_DELTA : RS_SAME;
 	}
 	need = 7u + (kind == RS_FULL ? 4u + count : kind == RS_DELTA ? nb + nchg : 0u);
-	if (rs_len + need > RS_BUF_SIZE) {
+	if (!rs_fit(need)) {
 		rs_drop_unsent();
 		kind = RS_FULL;
 		need = 7u + 4u + count;
-		if (rs_len + need > RS_BUF_SIZE)
+		if (!rs_fit(need))
 			return;   /* the batch in flight fills the buffer: this frame is lost */
 	}
 
-	off = rs_len;
+	off = rs_head;
 	rs_buf[off]     = (u8)((need - 2u) >> 8);
 	rs_buf[off + 1] = (u8)(need - 2u);
 	rs_buf[off + 2] = kind;
@@ -1985,13 +2343,111 @@ static void rs_capture(void)
 			}
 		}
 	}
-	rs_len += need;
+	rs_head += need;
 	rs_count++;
 	memcpy(rs_prev, rs_cur, count);
 	rs_prev_count = count;
 	rs_prev_wl = ra_wl_seq;
 	rs_prev_ok = 1;
 	rs_force_full = 0;
+}
+
+/* The recording thread. It looks at the game's frame counter every millisecond, as the main loop does,
+ * and records each new frame; the main loop only sends. */
+static u32 rec_stack[512] __attribute__((aligned(32)));
+
+static u32 rec_thread(void *arg)
+{
+	static u32 q_buf[4] __attribute__((aligned(32)));
+	s32 q = os_message_queue_create(q_buf, 4), t;
+	u32 msg, now, us, ctr, last_ctr = 0, frame = 0, last_fire = 0, last_change = 0, acc = 0, last_rec = 0;
+	u8 run = 0, dead = 0, fire;
+	(void)arg;
+
+	if (q < 0)
+		return 0;
+	rec_ok = 1;
+	for (;;) {
+		t = os_create_timer(1000, 0, q, 1);
+		if (t < 0) {
+			rec_ok = 0;            /* (the main loop records then, as without this thread) */
+			os_message_queue_destroy(q);
+			return 0;
+		}
+		os_message_queue_receive(q, &msg, 0);
+		os_destroy_timer(t);
+		if (!rs_on || !rp_count || rp_fetch) {
+			run = 0;
+			continue;
+		}
+		os_sync_before_read((void *)RA_VBI_COUNTER_PHYS, 4);
+		ctr = *(volatile u32 *)RA_VBI_COUNTER_PHYS;
+		now = vi_read_hw_timer();
+		if (!run) {
+			run = 1;
+			if (!frame)
+				frame = ctr;
+			last_ctr = ctr;
+			last_fire = last_change = now;
+			dead = 0;
+			last_rec = 0;
+			continue;
+		}
+		us = vi_ticks_to_us(now - last_fire);
+		fire = 0;
+		if (ctr != last_ctr) {
+			u32 d = ctr - last_ctr;
+			frame += d < 600u ? d : 1u;    /* (a wild jump: the game was reset) */
+			last_ctr = ctr;
+			last_change = now;
+			dead = 0;
+			fire = 1;
+		} else if (us > (dead ? 16167u : 33334u)) {   /* no frame counter: go by time */
+			fire = 1;
+			if (!dead && vi_ticks_to_us(now - last_change) >= 500000u) {
+				dead = 1;
+				acc = 0;
+			}
+			if (dead) {
+				acc += us;
+				frame += acc / 16667u;
+				acc %= 16667u;
+			}
+		}
+		if (!fire)
+			continue;
+		last_fire = now;
+		rs_lock();
+		if (rp_count && !rp_fetch) {
+			if (last_rec) {
+				us = vi_ticks_to_us(now - last_rec);
+				if (us > rec_gap_max)
+					rec_gap_max = us;
+			}
+			last_rec = now | 1u;
+			rs_capture(frame);
+		}
+		rs_unlock();
+	}
+}
+
+/* Once, before the first frame. Without the thread or its lock the main loop records. */
+static void rec_start(void)
+{
+	static u32 q_buf[2] __attribute__((aligned(32)));
+	static u8 done;
+	s32 id;
+	if (done)
+		return;
+	done = 1;
+	rs_lock_q = os_message_queue_create(q_buf, 1);
+	if (rs_lock_q < 0)
+		return;
+	rs_unlock();
+	id = os_thread_create(rec_thread, NULL, (u8 *)rec_stack + sizeof(rec_stack), sizeof(rec_stack),
+	                      os_thread_get_priority(os_get_thread_id()), 0);
+	if (id >= 0)
+		os_thread_continue(id);
 }
 
 /* The reply to the batch in flight: it confirms the batch. 0 = the link is
@@ -2006,10 +2462,12 @@ static s32 rs_collect(void)
 		return ret;
 	if (ret == 0) {
 		ra_parse_response(ra_snap_rx_buf);
+		rs_lock();
 		if (rs_sent_count)
 			rs_drop_front(rs_sent_count);
+		rs_unlock();
 	}
-	rs_sent_len = rs_sent_count = 0;   /* failed: those records go out again */
+	rs_sent_count = 0;   /* failed: those records go out again */
 	return 0;
 }
 
@@ -2017,20 +2475,26 @@ static void rs_send(void)
 {
 	ra_gc_header_t *hdr = (ra_gc_header_t *)ra_snap_tx_buf;
 	u8 *p = ra_snap_tx_buf + sizeof(ra_gc_header_t);
-	u32 off = 0, n = 0, l;
+	u32 off = 0, n = 0, l, at;
 	const u32 room = RA_SNAP_TX_BUDGET - sizeof(ra_gc_header_t) - RS_BATCH_HDR;
 
 	if (rs_sent_count || !rs_count || ra_usb_posted())
 		return;
+	rs_lock();
+	at = rs_tail;
 	while (n < rs_count && n < 0xFFFFu) {
-		l = rs_rec_len(off);
+		l = rs_rec_len(at);
 		if (off + l > room)
 			break;
+		memcpy(p + RS_BATCH_HDR + off, rs_buf + at, l);
+		at = rs_next(at);
 		off += l;
 		n++;
 	}
-	if (!n)
+	if (!n) {
+		rs_unlock();
 		return;
+	}
 	hdr->magic       = RA_MAGIC_GC_TO_ESP;
 	hdr->command     = RA_CMD_SNAPSHOT_BATCH;
 	hdr->payload_len = (u16)(RS_BATCH_HDR + off);
@@ -2038,11 +2502,10 @@ static void rs_send(void)
 	rs_put32(p + 4, rs_first_seq);
 	p[8] = (u8)(n >> 8);
 	p[9] = (u8)n;
-	memcpy(p + RS_BATCH_HDR, rs_buf, off);
+	rs_unlock();
 	memset(ra_snap_rx_buf, 0, sizeof(ra_snap_rx_buf));
 	if (ra_usb_post(ra_snap_tx_buf, sizeof(ra_gc_header_t) + RS_BATCH_HDR + off,
 	                ra_snap_rx_buf, sizeof(ra_snap_rx_buf)) == 0) {
-		rs_sent_len = off;
 		rs_sent_count = n;
 	}
 }
@@ -2053,6 +2516,7 @@ static void rs_send(void)
  * carry the next ADDR_QUERY round (multi-pass convergence), a
  * WATCHLIST_APPEND, or a WATCHLIST_REMOVE — all handled by
  * ra_parse_response. */
+#if !RA_LINK_NET
 static s32 ra_send_addr_response(void)
 {
 	ra_gc_header_t      *hdr;
@@ -2101,6 +2565,8 @@ static s32 ra_send_addr_response(void)
 	ra_parse_response(ra_snap_rx_buf);
 	return 0;
 }
+
+#endif
 
 /* Phase D2 in-game RESYNC — re-fetch the full watchlist via chunks (~300ms
  * of legacy round-trips, one-time repair) and adopt the ESP's seq base.
@@ -2415,8 +2881,9 @@ static u32 ra_poll_thread(void *arg)
 			/* Phase C: pull the chain descriptor table (once per game).
 			 * Any failure or an empty table just leaves Phase C off —
 			 * the legacy ADDR_QUERY path is unaffected. */
+#if !RA_LINK_NET
 			ra_fetch_chain_table();
-#if RA_LINK_NET
+#else
 			ra_extras_icon(EXTRA_ICON_READY);
 #endif
 		}
@@ -2526,7 +2993,11 @@ static u32 ra_poll_thread(void *arg)
 #endif
 
 #if RA_LINK_NET
-			ra_extras_step();
+			{
+				u32 _w = vi_read_hw_timer();
+				ra_extras_step();
+				rw_note(RW_ICONS, _w);
+			}
 #endif
 			os_sync_before_read((void *)RA_VBI_COUNTER_PHYS, 4);
 			ctr = *(volatile u32 *)RA_VBI_COUNTER_PHYS;
@@ -2618,19 +3089,35 @@ static u32 ra_poll_thread(void *arg)
 				 * fire's snapshot goes on the wire — the same sequence the ESP
 				 * sees over EXI. Still in flight = skip the fire. */
 #if RA_LINK_NET
+				u32 _w = vi_read_hw_timer();
+				rec_start();
 				rs_check_peer();
-				if (rs_on && ra_chain_node_count == 0) {
+				if (rp_fetch) {
+					u32 crc, want = ra_net_plan(&crc);
+					if (rp_get_plan(want, crc) == 0)
+						rp_fetch = 0;
+					else
+						ra_sleep(200);   /* (a lost connection: the next one says what to do) */
+				}
+				if (rs_on) {
 					/* stream: record this frame, then send what piled up
 					 * if the last batch has been answered */
-					rs_capture();
-					if (rs_collect() == 0) {
-						for (i = 0; i < 12 && ra_pending_query_count > 0; i++)
-							(void)ra_send_addr_response();
+					if (!(rec_ok && rp_count))
+						rs_capture(ra_game_frame);
+					i = rs_collect();
+					rw_note(RW_REPLY, _w);
+					if (i == 0) {
+						_w = vi_read_hw_timer();
 						ra_do_resync();
+						rw_note(RW_OTHER, _w);
+						_w = vi_read_hw_timer();
 						rs_send();
+						rw_note(RW_SEND, _w);
 					}
-				} else
-#endif
+				} else {
+					(void)ra_usb_init();   /* (an app that doesn't take batches: none does that now) */
+				}
+#else
 				if (ra_snap_collect() == 0) {
 #if RA_SPIKE_LOG
 					_maxw = 0;
@@ -2644,6 +3131,7 @@ static u32 ra_poll_thread(void *arg)
 					ra_do_resync();
 					(void)ra_send_snapshot();
 				}
+#endif
 #else
 				(void)ra_send_snapshot();
 #if RA_SPIKE_LOG

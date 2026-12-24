@@ -29,7 +29,7 @@ def clang_cl() -> str:
 
 
 def main() -> int:
-    srcs = [os.path.join(HERE, "wiira_shim.c"), os.path.join(HERE, "rc_game_arena_pc.c")]
+    srcs = [os.path.join(HERE, "wiira_shim.c"), os.path.join(HERE, "wiira_plan.c"), os.path.join(HERE, "rc_game_arena_pc.c")]
     for sub in ("src", os.path.join("src", "rapi"), os.path.join("src", "rcheevos"), os.path.join("src", "rhash")):
         srcs += sorted(glob.glob(os.path.join(RC, sub, "*.c")))
     skip = ("rc_game_arena.c", "rc_libretro.c", "rc_client_raintegration.c", "hash_zip.c", "hash_encrypted.c", "aes.c")
