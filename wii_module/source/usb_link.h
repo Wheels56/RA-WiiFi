@@ -53,6 +53,7 @@ u32 ra_usb_posted(void);
  * goes up with every new hello; stream = 1 when the app takes frame batches,
  * with the stream id and last record it already has. */
 u32 ra_net_peer(u32 *stream, u32 *id, u32 *last);
+u32 ra_net_plan(u32 *crc);
 #endif
 
 /* Largest request: 8192 would need a framing pad byte (8193 = 3 pages). */

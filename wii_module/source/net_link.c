@@ -13,7 +13,7 @@
  *     version + disc version (the hello), then the game's RetroAchievements
  *     hash (32 characters) if the hasher app has it. The PC app loads the
  *     game's achievements and answers with one frame: "RDY1" (ready; "RDY2" +
- *     stream id + last record when it takes frame batches), "NON1" (nothing
+ *     stream id + last record + its read plan's size and CRC when it takes frame batches), "NON1" (nothing
  *     for this game: stay connected, but there is nothing to do) or
  *     "ERR1"+text (it then closes). ra_usb_init returns 0 only after "RDY".
  *   then: one frame per RA request, one frame per RA reply.
@@ -46,7 +46,8 @@
 
 #define RA_NET_TCP_PORT  47831
 #define RA_NET_UDP_PORT  47830
-#define NET_VERSION      3   /* 2: can stream frame batches (the app answers "RDY2"); 3: sends the hash */
+#define NET_VERSION      4   /* 2: can stream frame batches (the app answers "RDY2"); 3: sends the hash;
+                              * 4: follows a read plan (ra_plan.h) */
 #define RA_USB_EIDLE     (-305)   /* reap with nothing posted (as usb_link.c) */
 
 #define ALIGNED32 __attribute__((aligned(32)))
@@ -92,7 +93,14 @@ static volatile u32 g_top_gen;       /* bumped when the net thread restarts Wi-F
 static u8  g_thread_started;
 static u8  g_game_id[8];
 /* What the app said in its last "ready" (RA thread). */
-static u32 g_hello_gen, g_peer_stream, g_peer_id, g_peer_last;
+static u32 g_hello_gen, g_peer_stream, g_peer_id, g_peer_last, g_peer_plan, g_peer_plan_crc;
+
+/* The app's read plan: its number of nodes (0 = it has none for this game) and its CRC. */
+u32 ra_net_plan(u32 *crc)
+{
+	*crc = g_peer_plan_crc;
+	return g_peer_plan;
+}
 
 u32 ra_net_peer(u32 *stream, u32 *id, u32 *last)
 {
@@ -681,11 +689,15 @@ static s32 hello_once(u32 wait_ms)
 			break;
 		if (n >= 4 && memcmp(r_rx + 2, "RDY", 3) == 0 && (r_rx[2 + 3] == '1' || r_rx[2 + 3] == '2')) {
 			g_peer_stream = 0;
-			g_peer_id = g_peer_last = 0;
+			g_peer_id = g_peer_last = g_peer_plan = g_peer_plan_crc = 0;
 			if (n >= 12 && r_rx[2 + 3] == '2') {   /* "RDY2" + u32 stream id + u32 last record */
 				g_peer_stream = 1;
 				g_peer_id = be32s(r_rx + 2 + 4);
 				g_peer_last = be32s(r_rx + 2 + 8);
+				if (n >= 20) {                     /* + u32 nodes + u32 CRC of the read plan */
+					g_peer_plan = be32s(r_rx + 2 + 12);
+					g_peer_plan_crc = be32s(r_rx + 2 + 16);
+				}
 			}
 			g_hello_gen++;
 			frame_pop((u32)n);

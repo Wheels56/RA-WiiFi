@@ -59,8 +59,18 @@ CMD_DEBUG_LOG, CMD_RESET_CREDENTIALS, CMD_GET_CHAIN_CHUNK = 0x09, 0x0A, 0x0B
 #     REC_DELTA: bitmap of changed bytes (bit i of byte i // 8), then the changed bytes in order
 #     REC_SAME:  nothing (same values as the record before)
 # Deltas are against the record before, across batches, so the app keeps the last values.
+# With a read plan (hello version 4; wii_module/source/ra_plan.h) the Wii follows the pointers itself:
+#     REC_PLAN_FULL, REC_PLAN: all values, or those that changed, as ra_plan.h packs them
+#     REC_PLAN_PART: a piece of a frame too big for one record; the rest follow. REC_FIRST is added to the
+#                    kind of each frame's first record
+#     REC_STATS: u32 average and longest time to read a frame (us), u32 frames missed, u32 records lost,
+#               then the longest times (us): between two frames, and waiting to send, for replies, for messages, icons;
+#               then the size of the Wii's record buffer, the most in use, and the bytes a frame takes
 CMD_SNAPSHOT_BATCH = 0x0C
 REC_FULL, REC_DELTA, REC_SAME = 0, 1, 2
+REC_PLAN_FULL, REC_PLAN, REC_PLAN_PART, REC_STATS, REC_FIRST = 3, 4, 5, 6, 0x80
+PLAN_MAX = 4700     # nodes the module has room for (main.c: RP_MAX_NODES)
+PLAN_CHUNK = 512
 MAX_CATCH_UP = 10   # checks to run for one record when frames were missed (timers stay on time)
 EVT_NONE, EVT_ACHIEVEMENT, EVT_WATCHLIST_UPDATE, EVT_WATCHLIST_APPEND = 0x00, 0x01, 0x02, 0x0B
 ST_GAME_LOADED, ST_ACTIVE = 0x06, 0x07
@@ -194,6 +204,11 @@ class RC:
         d.wiira_cache_put.argtypes = [C.POINTER(C.c_uint32), C.POINTER(C.c_uint8), C.c_uint32]
         d.wiira_next_event.argtypes = [C.POINTER(C.c_uint32)] * 3 + [C.c_char_p, C.c_int]
         d.wiira_hash_file.argtypes = [C.c_char_p, C.c_char_p]
+        d.wiira_plan_build.argtypes = [C.c_void_p]
+        d.wiira_plan_game.argtypes = [C.c_char_p]
+        d.wiira_plan_why.restype = C.c_char_p
+        d.wiira_plan_nodes.argtypes = [C.c_uint32, C.c_uint32, C.c_char_p]
+        d.wiira_plan_apply.argtypes = [C.c_char_p, C.c_uint32, C.c_int]
         d.wiira_install_events.argtypes = [C.c_void_p]
         for name in ("rc_client_do_frame", "rc_client_idle", "rc_client_unload_game", "rc_client_reset"):
             getattr(d, name).argtypes = [C.c_void_p]
@@ -303,6 +318,32 @@ class RC:
     def cache_put(self, addrs: list[int], values: bytes) -> None:
         n = min(len(addrs), len(values))
         self.dll.wiira_cache_put((C.c_uint32 * n)(*addrs[:n]), (C.c_uint8 * n).from_buffer_copy(values[:n]), n)
+
+    def cache_keep(self, addrs: list[int]) -> None:
+        self.dll.wiira_cache_keep((C.c_uint32 * len(addrs))(*addrs), len(addrs))
+
+    def plan(self, game_id: str = "") -> bytes:
+        """The read plan of the loaded game (8 bytes a node), or b"" if it can't have one. With the game's ID,
+        without what only the game's versions for other regions need."""
+        self.dll.wiira_plan_game(game_id.encode("ascii", "replace"))
+        n = self.dll.wiira_plan_build(self.client)
+        if not 0 < n <= PLAN_MAX:
+            why = self.dll.wiira_plan_why().decode() or (f"{n} reads" if n else "nothing to read")
+            log(f"No read plan for this game ({why}): the Wii reads from a list of addresses instead")
+            return b""
+        out = C.create_string_buffer(8 * n)
+        self.dll.wiira_plan_nodes(0, n, out)
+        return out.raw
+
+    def plan_apply(self, record: bytes, full: bool) -> int:
+        """1: the frame can be checked, 2: it can't (the game changed a pointer while the Wii was
+        reading), 0: a full record is needed."""
+        return self.dll.wiira_plan_apply(record, len(record), 1 if full else 0)
+
+    def plan_torn(self) -> tuple[int, int]:
+        a, n = C.c_uint32(), C.c_uint32()
+        self.dll.wiira_plan_torn(C.byref(a), C.byref(n))
+        return a.value, n.value
 
     def cache_reset(self) -> None:
         self.dll.wiira_cache_reset()
@@ -422,6 +463,11 @@ class Session:
         self.version = 1
         self.gamecube = False
         self.gid = ""
+        self.plan = b""                  # the read plan (hello version 4), b"" = the watchlist
+        self.parts = b""                 # the pieces so far of the frame being received
+        self.missed = 0                  # frames the Wii didn't record
+        self.torn = self.torn_told = 0   # frames that weren't whole (check_plan)
+        self.last_seen: int | None = None
 
     # watchlist
     def grow(self, pend: list[tuple[int, int]]) -> int:
@@ -443,6 +489,7 @@ class Session:
         self.wl, self.wl_set = [], set()
         self.grow(self.rc.addresses())
         self.grow(pend)
+        self.rc.cache_keep(self.wl)
         if len(self.wl) >= MAX_WATCH and not self.settings.get("_full"):
             self.settings["_full"] = True
             log(f"Warning: the watchlist is full ({MAX_WATCH} bytes); some achievements may not work")
@@ -475,32 +522,51 @@ class Session:
             self.stream = st
             self.wl, self.wl_set = st["wl"], st["wl_set"]
             self.published, self.seq = st["published"], st["seq"]
+            self.plan, self.parts = st["plan"], st["parts"]
+            self.last_frame = self.last_seen = st["frame"]
             log(f"Picking up the stream after frame record {st['last_seq']}")
-            self.link.send(b"RDY2" + struct.pack(">II", st["id"], st["last_seq"]))
+            self.ready(st["id"], st["last_seq"])
             return True
         if gid != self.settings.get("_loaded_id") and not self.load(gid):
             return False
         self.game_id = gid
         self.rc.cache_reset()
-        self.grow(self.rc.addresses())   # the fixed addresses and each pointer chain's root;
-        self.grow(self.rc.pending())     # the rest of the chains resolve as frames arrive
+        self.plan = self.rc.plan(gid) if version >= 4 and not self.gamecube else b""
+        if self.plan:
+            out = self.rc.dll.wiira_plan_left_out()
+            log(f"The Wii reads {len(self.plan) // 8} places in its memory every frame"
+                + (f" ({out} values for other versions of the game left out)" if out else ""))
+        else:
+            self.grow(self.rc.addresses())   # the fixed addresses and each pointer chain's root;
+            self.grow(self.rc.pending())     # the rest of the chains resolve as frames arrive
+            log(f"Watching {len(self.wl)} bytes of Wii memory to start with")
         self.published = list(self.wl)
         self.seq = 0
-        log(f"Watching {len(self.wl)} bytes of Wii memory to start with")
         if version >= 2:
-            self.stream = {"game": gid, "id": 0, "last_seq": 0, "vals": None, "wl_seq": 0, "frame": None}
+            self.stream = {"game": gid, "id": 0, "last_seq": 0, "vals": None, "wl_seq": 0, "frame": None,
+                           "plan": self.plan, "parts": b""}
             self.save_stream()
             self.settings["_stream"] = self.stream
-            self.link.send(b"RDY2" + struct.pack(">II", 0, 0))
+            self.ready(0, 0)
         else:
             self.settings.pop("_stream", None)
             self.link.send(b"RDY1")
         return True
 
-    def start_over(self) -> bytes:
+    def ready(self, stream: int, last_seq: int) -> None:
+        msg = b"RDY2" + struct.pack(">II", stream, last_seq)
+        if self.version >= 4:
+            msg += struct.pack(">II", len(self.plan) // 8, zlib.crc32(self.plan))
+        self.link.send(msg)
+
+    def start_over(self) -> bytes | None:
         """The Wii started the same game again (a new stream): start the achievements over too."""
         log("The game was started again")
         self.rc.reset()
+        if self.plan:
+            self.last_frame = self.last_seen = None
+            self.parts = b""
+            return None
         self.wl, self.wl_set = [], set()
         self.grow(self.rc.addresses())
         self.grow(self.rc.pending())
@@ -517,7 +583,8 @@ class Session:
 
     def save_stream(self) -> None:
         if self.stream is not None:
-            self.stream.update(wl=self.wl, wl_set=self.wl_set, published=self.published, seq=self.seq)
+            self.stream.update(wl=self.wl, wl_set=self.wl_set, published=self.published, seq=self.seq,
+                               parts=self.parts, frame=self.last_frame)
 
     def load(self, gid: str) -> bool:
         """Load the game's achievements. The Wii's own hash is the one to use: it was made from the
@@ -593,9 +660,15 @@ class Session:
             self.link.send(self.answer(req))
             if time.monotonic() - self.last_report > 60:
                 self.last_report = time.monotonic()
-                log(f"{self.frames} frames checked in the last minute ({self.deferred} waiting for memory); "
-                    f"watching {len(self.wl)} bytes")
-                self.frames = self.deferred = 0
+                if self.plan:
+                    stray = self.rc.dll.wiira_stray_reads()
+                    log(f"{self.frames} frames checked in the last minute, {self.missed + self.deferred} missed"
+                        + (f", {self.torn} set aside" if self.torn else "")
+                        + (f"; {stray} reads outside the plan" if stray else ""))
+                else:
+                    log(f"{self.frames} frames checked in the last minute ({self.deferred} waiting for memory); "
+                        f"watching {len(self.wl)} bytes")
+                self.frames = self.deferred = self.missed = self.torn = 0
 
     # requests
     def answer(self, req: bytes) -> bytes:
@@ -609,7 +682,10 @@ class Session:
             return pad + self.watchlist_chunk(struct.unpack(">H", req[4:6])[0])
         if cmd == CMD_GET_CHAIN_CHUNK:
             idx = struct.unpack(">H", req[4:6])[0]
-            body = esp_header(self.status, data=struct.pack(">HHHBB", idx, 0, 0, 1, 0))   # no chain table
+            part = self.plan[8 * PLAN_CHUNK * idx:8 * PLAN_CHUNK * (idx + 1)]
+            total = len(self.plan) // 8
+            body = esp_header(self.status, data=struct.pack(
+                ">HHHBB", idx, len(part) // 8, total, int(PLAN_CHUNK * (idx + 1) >= total), 0) + part)
             return pad + body + struct.pack(">I", zlib.crc32(body))
         if cmd == CMD_SNAPSHOT:
             return self.snapshot(req)
@@ -711,6 +787,35 @@ class Session:
         self.take_events()
         return None
 
+    def check_plan(self, frame: int, kind: int, record: bytes) -> bool:
+        """One frame recorded with the read plan. False: it doesn't fit, a full record is needed."""
+        state = self.rc.plan_apply(record, kind == REC_PLAN_FULL)
+        if not state:
+            self.deferred += 1
+            return False
+        self.update_at = 0.0
+        self.status = ST_ACTIVE
+        if self.last_seen is not None and 0 < frame - self.last_seen:
+            self.missed += min(frame - self.last_seen - 1, 3600)
+        self.last_seen = frame
+        if state == 2:
+            self.torn += 1
+            if self.torn_told < 10:
+                self.torn_told += 1
+                a, node = self.rc.plan_torn()
+                log(f"Frame {frame} set aside: the game's memory changed while it was read "
+                    f"({a:08x}, place {node})")
+            return True
+        n = 1
+        if self.last_frame is not None and 0 < frame - self.last_frame:
+            n = min(frame - self.last_frame, MAX_CATCH_UP)   # frames missed or set aside: keep timers on time
+        self.last_frame = frame
+        for _ in range(n):
+            self.rc.do_frame()
+        self.frames += 1
+        self.take_events()
+        return True
+
     def batch(self, req: bytes) -> bytes:
         """A batch of frame records (see CMD_SNAPSHOT_BATCH): every record is decoded, so the
         values stay in step with the Wii's; records are checked until one needs a reply."""
@@ -736,6 +841,34 @@ class Session:
                 continue   # (already checked: a batch sent again after a lost reply)
             kind = rec[0]
             frame = struct.unpack(">I", rec[1:5])[0]
+            if kind == REC_STATS:
+                st["last_seq"] = seq
+                if len(rec) >= 21:
+                    avg, top, gone, lost = struct.unpack(">4I", rec[5:21])
+                    log(f"Wii: reads a frame in {avg / 1000:.1f} ms (at most {top / 1000:.1f}), "
+                        f"{gone} frames missed, {lost} records lost")
+                if len(rec) >= 41:
+                    w = [round(x / 1000) for x in struct.unpack(">5I", rec[21:41])]
+                    log(f"Wii: longest gap between frames {w[0]} ms; longest waits: sending {w[1]} ms, "
+                        f"replies {w[2]} ms, messages {w[3]} ms, icons {w[4]} ms")
+                if len(rec) >= 53:
+                    size, peak, per = struct.unpack(">3I", rec[41:53])
+                    log(f"Wii: {per} bytes a frame; at most {peak // 1024} of {size // 1024} KB waiting to be sent")
+                continue
+            if kind & 0x7F in (REC_PLAN_FULL, REC_PLAN, REC_PLAN_PART):
+                if kind & REC_FIRST:
+                    self.parts = b""
+                kind &= 0x7F
+                gap = seq != st["last_seq"] + 1 and kind != REC_PLAN_FULL
+                st["last_seq"] = seq
+                self.parts += rec[5:]
+                if kind == REC_PLAN_PART:
+                    continue
+                whole, self.parts = self.parts, b""
+                if (gap or not self.check_plan(frame, kind, whole)) and out is None \
+                        and (not self.update_at or time.monotonic() - self.update_at > 3):
+                    out = self.publish(self.seq + 1)   # (makes the Wii send a full record)
+                continue
             if kind == REC_FULL:
                 wl_seq, count = struct.unpack(">HH", rec[5:9])
                 vals = bytes(rec[9:9 + count])
@@ -887,7 +1020,7 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
 def track(rc: RC, settings: dict, ip: str | None = None) -> int:
     """Find the Wii and follow the game on it, until settings["_stop"]."""
     settings.pop("_loaded_id", None)
-    log("Looking for the Wii (start a game with the RA-WiiFi cIOS or Nintendont + RA-WiiFi)...")
+    log("Looking for the Wii (start a game with the RA-WiiFi cIOS)...")
     notify("looking")
     refused_since = 0.0
     while not settings.get("_stop"):

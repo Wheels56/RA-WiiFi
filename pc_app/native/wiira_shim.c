@@ -30,7 +30,10 @@ volatile int g_rc_u1_active = 0;
 #define MEM2_SIZE 0x04000000u
 
 static uint8_t* g_mem;    /* MEM1 then MEM2 */
-static uint8_t* g_have;   /* 1 = this byte came from a snapshot */
+static uint8_t* g_have;   /* 0 = never seen; else the frame it came with, counted 1..255 (read plan: 1 always without) */
+static uint8_t g_now;     /* read plan: this frame's count (0 = no plan) */
+static uint32_t g_stray;  /* read plan: bytes read that this frame didn't bring */
+static int g_stray_on = 1;
 
 static int map(uint32_t address, uint32_t* index)
 {
@@ -56,6 +59,7 @@ EXPORT int wiira_cache_init(void)
 
 EXPORT void wiira_cache_reset(void)
 {
+  g_now = 0;
   if (g_mem) {
     memset(g_mem, 0, MEM1_SIZE + MEM2_SIZE);
     memset(g_have, 0, MEM1_SIZE + MEM2_SIZE);
@@ -74,6 +78,66 @@ EXPORT void wiira_cache_put(const uint32_t* addresses, const uint8_t* values, ui
   }
 }
 
+/* Forget which bytes are known, except these: the rest aren't watched any more, so rcheevos has to ask
+ * for them again (wiira_pending) when it needs them. */
+EXPORT void wiira_cache_keep(const uint32_t* addresses, uint32_t count)
+{
+  uint32_t i, idx;
+  if (!g_mem)
+    return;
+  for (i = 0; i < count; i++) {
+    if (map(addresses[i], &idx) && g_have[idx])
+      g_have[idx] = 2;
+  }
+  for (i = 0; i < MEM1_SIZE + MEM2_SIZE; i++)
+    g_have[i] >>= 1;
+}
+
+/* The read plan's frames (wiira_plan.c): each brings every byte the achievements read. */
+void wiira_frame_begin(void)
+{
+  g_now = (uint8_t)(g_now == 255 ? 1 : g_now + 1);
+}
+
+void wiira_frame_put(uint32_t address, uint32_t value, uint32_t width)
+{
+  uint32_t i, idx;
+  for (i = 0; i < width; i++, value >>= 8) {
+    if (map(address + i, &idx)) {
+      g_mem[idx] = (uint8_t)value;
+      g_have[idx] = g_now;
+    }
+  }
+}
+
+void wiira_stray_on(int on)
+{
+  g_stray_on = on;
+}
+
+/* What rcheevos would read there. 0: the frame didn't bring all of it. */
+int wiira_frame_get(uint32_t address, uint32_t width, uint32_t* value)
+{
+  uint32_t i, idx, v = 0;
+  for (i = 0; i < width; i++) {
+    if (map(address + i, &idx)) {
+      if (g_have[idx] != g_now)
+        return 0;
+      v |= (uint32_t)g_mem[idx] << (8 * i);
+    }
+  }
+  *value = v;
+  return 1;
+}
+
+/* Bytes read since the last call that the frame didn't bring: 0 unless the plan is wrong. */
+EXPORT uint32_t wiira_stray_reads(void)
+{
+  uint32_t n = g_stray;
+  g_stray = 0;
+  return n;
+}
+
 static uint32_t RC_CCONV read_memory(uint32_t address, uint8_t* buffer, uint32_t num_bytes, rc_client_t* client)
 {
   uint32_t i, idx;
@@ -81,8 +145,14 @@ static uint32_t RC_CCONV read_memory(uint32_t address, uint8_t* buffer, uint32_t
   /* Outside RAM reads as zeros rather than "invalid": a pointer chain can briefly point
    * anywhere while the game loads, and an invalid read would switch the achievement off
    * for the rest of the session. */
-  for (i = 0; i < num_bytes; i++)
-    buffer[i] = map(address + i, &idx) ? g_mem[idx] : 0;
+  for (i = 0; i < num_bytes; i++) {
+    buffer[i] = 0;
+    if (map(address + i, &idx)) {
+      buffer[i] = g_mem[idx];
+      if (g_now && g_have[idx] != g_now && g_stray_on)
+        g_stray++;
+    }
+  }
   return num_bytes;
 }
 
