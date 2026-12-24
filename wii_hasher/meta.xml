@@ -2,7 +2,7 @@
 <app version="1">
   <name>RA-WiiFi</name>
   <coder>RA-WiiFi</coder>
-  <version>1.4.0</version>
+  <version>1.2.3</version>
   <short_description>RetroAchievements on your Wii</short_description>
   <long_description>Earn RetroAchievements in your Wii games over Wi-Fi.
 

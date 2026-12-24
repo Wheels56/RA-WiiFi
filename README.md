@@ -27,9 +27,10 @@ USB port. It comes in two versions:
 | | Wii-only | Wii + PC |
 | --- | --- | --- |
 | LEGO Star Wars: The Complete Saga (USA), from SD | works | works |
-| Mario Kart Wii (USA), from SD | works | not tested |
+| Mario Kart Wii (USA), from SD | works | works |
+| Call of Duty: Modern Warfare – Reflex Edition (USA), from disc | works | not tested |
 | Games on a USB drive | not tested on a Wii | not tested |
-| Game discs | hashing works; unlocks not tested yet | not tested |
+| Other game discs | not tested | not tested |
 | Other games, other regions | not tested | not tested |
 | Wii U (vWii) | not tested, don't try it yet | not tested, don't try it yet |
 
@@ -95,8 +96,8 @@ unlock.
 
 An unlock also plays a short chime on the first Wii Remote's speaker. If you don't hear it, turn the
 volume up in the HOME menu, under **Wii Remote Settings**. If the game is playing its own sound on the
-remote, the chime waits for a gap, and is skipped after about 4 seconds. Tested on a Wii in Mario Kart
-Wii so far; a game without the functions it needs just shows the trophy.
+remote, that sound is muted while the chime plays. Tested on a Wii in Mario Kart Wii and Call of Duty:
+Modern Warfare – Reflex Edition so far; a game without the functions it needs just shows the trophy.
 
 ### SD, USB and disc games
 
@@ -106,9 +107,8 @@ Wii so far; a game without the functions it needs just shows the trophy.
 - **Discs:** start them from USB Loader GX. The Wii's own Disc Channel doesn't use the RA-WiiFi
   cIOS, so achievements don't work from there.
 
-USB and disc support has been tested in Dolphin and with drive images. On a Wii, hashing a disc has
-worked with one game so far. It needs version 1.2.2 or
-newer: 1.2.1 says "the drive doesn't answer". Unlocks in disc games, and USB drives, haven't been tested on a Wii yet.
+USB and disc support has been tested in Dolphin and with drive images. On a Wii, one game has been hashed
+and played from disc (Call of Duty: Modern Warfare – Reflex Edition). USB drives haven't been tested on a Wii yet.
 
 ### The code files
 
@@ -130,23 +130,23 @@ checked once per frame, draws the icons and plays the chime. It doesn't change a
 
 ### Set up and play
 
-1. Do steps 1 to 4 and 6 of the [Wii-only setup](#set-up), but with `RA-WiiFi_WiiPC` from the
-   [latest release](../../releases/latest). Its `apps` folder has this version's module.
-2. Copy `RA-WiiFi.exe` from the same zip to the PC. Always use the module and the app from the same
-   release: older ones don't match.
-3. Double-click `RA-WiiFi.exe`. The first time, it asks you to sign in to RetroAchievements.
-4. Start the game from USB Loader GX. The disc-slot light shows the module's progress:
+1. Follow the [Wii-only setup](#set-up), but with `RA-WiiFi_WiiPC` from the
+   [latest release](../../releases/latest). Its `apps` folder has this version's module. In step 5 you
+   only need to hash your games: the sign-in on the Wii is for its **Wii** tab.
+2. Copy `RA-WiiFi.exe` from the same zip to the PC. Always use the module, the code files and the app
+   from the same release: older ones don't match.
+3. Double-click `RA-WiiFi.exe` and sign in to RetroAchievements under **Tools**.
+4. Start the game from USB Loader GX. The app shows it when the Wii connects. The disc-slot light shows
+   the module's progress:
    1. **on, and stays on:** the module is running and waiting for the game;
    2. **off, then one short blip:** the game was detected;
    3. **one long flash (about 1 second):** Wi-Fi is up and the module is waiting for the PC app.
-5. The first time you play a game, the app asks for its RetroAchievements hash. Copy it from the
-   **supported** list on the game's "Supported Game Files" page, for your region. You can also drop a
-   Wii `.iso` onto `RA-WiiFi.exe` to get its hash (`.wbfs` isn't supported).
-6. Play. Unlocks show in the window, and the disc-slot light pulses three times. Logs are in
-   `%APPDATA%\RA-WiiFi\logs`.
+5. Play. An unlock shows in the app and on the TV, with the same [icons and chime](#while-you-play) as the
+   Wii-only version, and the disc-slot light pulses three times. **Test trophy**, under **Tools**, shows
+   the trophy and plays the chime without unlocking anything.
 
-The code files from the RA-WiiFi app on the Wii also work here for the frame counter, but this version doesn't show
-the icons yet.
+The Wii sends the hash of a game you hashed there. For any other game, use **Hash a game file** or
+**Enter a hash** under **Tools**. Logs are in `%APPDATA%\RA-WiiFi\logs`.
 
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
 `hash FILE.iso` and `run --ip ADDRESS`.
@@ -163,15 +163,17 @@ From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-g
 - **Wi-Fi drops.** The Wii's Wi-Fi goes unsteady now and then and the connection closes. Both versions
   reconnect by themselves. With the Wii-only version an unlock can show up on the site late; it's
   kept in memory until it's sent, so don't turn the Wii off right after one if you've had trouble.
-  With the Wii + PC version, a long drop can miss achievements.
+  With the Wii + PC version, a very long drop can miss achievements.
 - **Missed frames:** in Mario Kart Wii, the biggest set tried, the Wii-only version missed about 4
-  frames in 110 seconds. An achievement that needs one exact frame could be missed.
+  frames in 110 seconds, and the Wii + PC version 1 in 12 minutes. An achievement that needs one exact
+  frame could be missed.
 - **Rich presence:** if a game's script is too big for the Wii, the profile shows "On Real Hardware!".
 - **Some sets don't fit.** The Wii-only version should fit nearly every Wii set, but not Guitar Hero:
   Warriors of Rock.
 - **"First time" achievements** watch your save file change, so they can't unlock for things your
   save already has done. Use a new save slot for those.
-- **No achievement list, progress indicators or leaderboards** on the Wii's screen.
+- **No achievement list, progress indicators or leaderboards** while you play. The RA-WiiFi app shows
+  your achievements.
 - **Unlocks earned while offline** are lost if the Wii is turned off before it reconnects.
 - **Only one PC app per Wii** (Wii + PC version). The module switches to the newest connection.
 
@@ -216,8 +218,8 @@ What RetroAchievements does with the data is in [its privacy policy](https://ret
   It runs inside a cIOS built from d2x-v11-beta3, base 56, plus `RAWIFI.app`.
 - **PC:** `RA-WiiFi.exe` (`pc_app/wiira.py`) does the ESP32's job. It signs in to RetroAchievements,
   loads the game's set with [rcheevos](https://github.com/RetroAchievements/rcheevos), tells the
-  Wii which memory to send, and checks every snapshot. Pointer chains are followed by growing the
-  watch list as pointers resolve.
+  Wii which memory to read, and checks every frame. The Wii follows the set's pointers itself, from a
+  plan the app builds, and sends the values that changed.
 
 The PC app finds the Wii with a UDP broadcast on port 47830 and connects to it on TCP port 47831.
 Messages are a 2-byte big-endian length followed by the same bytes the original adapter sends
@@ -242,7 +244,7 @@ python installer\make_installer.py <ciosmaps.xml> <d2x-v11-beta3 module folder> 
 python wii_module\wiionly\make_ca_list.py ...   # -> ca_list.h, the trusted certificate authorities (see the file)
 python pc_app\native\build_dll.py        # -> pc_app\wiira_rc.dll (Visual Studio + clang-cl)
 python pc_app\tests\test_sim.py          # simulated Wii + fake RetroAchievements server
-python -m PyInstaller --onefile --console --name RA-WiiFi --add-binary "pc_app\wiira_rc.dll;." --distpath release pc_app\wiira.py
+python pc_app\build_exe.py release       # -> release\RA-WiiFi.exe (pip install pyinstaller pillow)
 ```
 
 The module was built with Arm GNU Toolchain 13.3 (arm-none-eabi).
