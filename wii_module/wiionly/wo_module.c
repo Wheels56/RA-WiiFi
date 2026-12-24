@@ -472,6 +472,13 @@ static void icon_set(u32 icon)
 	icon_want = ++icon_n << 8 | icon;
 }
 
+/* runs that code in games that don't hand over a new picture every frame */
+#define RF_RD(a)       (*(volatile u32 *)(a))
+#define RF_WR(a, v)    (*(volatile u32 *)(a) = (v))
+#define RF_FRESH(a)    os_sync_before_read((void *)(a), 32)
+#define RF_FLUSH(a)    os_sync_after_write((void *)(a), 32)
+#include "wo_refresh.h"
+
 /* also looks for cheat codes: once a second until the icon code is found, then
  * every 5 s (codes can be added mid-game) */
 static void codes_step(void)
@@ -760,6 +767,7 @@ static u32 frame_thread(void *arg)
 			icon_set(st->ra_guess ? ICON_NONE : ICON_READY);
 		}
 		codes_step();
+		rf_step(now, now - last_change, cur, g_hook_frames, g_cheats == CHEATS_FRAME_CODE_ONLY && cheat_scan_icons);
 		led_step();
 		g_fr_loops++;
 		fr_sleep(2);
@@ -1035,6 +1043,8 @@ static void build_report(void)
 		o = put(o, " skipped "); o = put_u(o, g_hook_skipped);
 		o = put(o, g_cheats == CHEATS_FOUND ? " CHEATS (hardcore off)" : g_cheats == CHEATS_FRAME_CODE_ONLY ? " codes: ours only" : " codes: none");
 		o = put(o, " icons "); o = put_x(o, cheat_scan_icons); o = put(o, " sent "); o = put_u(o, icon_writes);
+		o = put(o, " refresh "); o = put_u(o, rf.state); o = put(o, "/"); o = put_u(o, rf.puts);
+		o = put(o, " "); o = put_x(o, rf.orig);
 		o = put(o, ") cost_us avg "); o = put_u(o, st->frame_us_avg); o = put(o, " max "); o = put_u(o, st->frame_us_max);
 		o = put(o, WO_NO_GAME_READS ? " NO-GAME-READS unlocks_kept_local " : "");
 		if (WO_NO_GAME_READS) o = put_u(o, g_fake_awards);
@@ -1051,15 +1061,14 @@ static void build_report(void)
 		o = put(o, " reads) + logic "); o = put_u(o, b_eval >> 6);
 		o = put(o, " (leaderboards "); o = put_u(o, b_lb >> 6); o = put(o, "; achievements evaluated ");
 		o = put_u(o, b_evald >> 6); o = put(o, " skipped "); o = put_u(o, b_skip >> 6); o = put(o, ")"); o = put(o, " + after "); o = put_u(o, b_post >> 6);
-		o = put(o, "\nlogic_counts: triggers "); o = put_u(o, b_trig >> 6); o = put(o, " groups "); o = put_u(o, b_group >> 6);
-		o = put(o, " conditions "); o = put_u(o, b_cond >> 6); o = put(o, " | leaderboards "); o = put_u(o, b_nlb >> 6);
-		o = put(o, " attempts "); o = put_u(o, b_lbst >> 6); o = put(o, " values "); o = put_u(o, b_val >> 6);
+#ifndef WO_PEEK                 /* (room for the test build's extras) */
 		if (pp_runs) {
 			o = put(o, "\nother_threads: per 8 ms took "); o = put_u(o, pp_gap_tk / pp_runs * 1000u / 1898u);
 			o = put(o, " us in "); o = put_u(o, pp_gaps / pp_runs); o = put(o, " gaps (under 50 us "); o = put_u(o, pp_small);
 			o = put(o, ", 50-500 us "); o = put_u(o, pp_mid); o = put(o, ", longer "); o = put_u(o, pp_big);
 			o = put(o, "; longest "); o = put_u(o, pp_max_tk * 1000u / 1898u); o = put(o, " us; probes "); o = put_u(o, pp_runs); o = put(o, ")");
 		}
+#endif
 #ifdef WO_PROFILER
 		o = put(o, "\nprofiler: record "); o = put_x(o, pf_tcb); o = put(o, " candidates "); o = put_u(o, pf_cands);
 		o = put(o, " samples "); o = put_u(o, pf_n); o = put(o, " misses "); o = put_u(o, pf_miss);
@@ -1099,8 +1108,7 @@ static void build_report(void)
 		o = put(o, " failures "); o = put_u(o, hs.failures);
 		o = put(o, " regions "); o = put_u(o, hs.regions);
 		o = put(o, "\nmapped: "); o = put_u(o, g_mapped.kb); o = put(o, " KB in "); o = put_u(o, g_mapped.added);
-		o = put(o, " of "); o = put_u(o, g_mapped.blocks); o = put(o, " blocks, states");
-		for (i = 0; i < g_mapped.blocks; i++) { o = put(o, " "); o = put_u(o, wo_map_state(i)); }
+		o = put(o, " of "); o = put_u(o, g_mapped.blocks); o = put(o, " blocks");
 		if (g_mapped.err) { o = put(o, " err "); o = put_u(o, g_mapped.err); }
 	}
 	o = put(o, "\n");
