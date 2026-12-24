@@ -21,9 +21,9 @@
 #include "gc_ra_protocol.h"
 #include "ra_build.h"
 #include "usb_link.h"
-#include "cheat_scan.h"
 #if RA_LINK_NET
 void ra_net_read_game_id(u8 *out);   /* net_link.c */
+#include "extras.h"
 #endif
 
 /* With RA_BUILD_USB_PROBE set, RAMOD is the USB spike (usbprobe.c) and none
@@ -1334,6 +1334,12 @@ static u32 ra_pm_stage = 0;
 
 static void ra_pm_put(u32 idx, u32 v)
 {
+#if RA_LINK_NET
+	/* Wi-Fi build: USB Loader GX's code list can reach up to 0x2FF8, and the
+	 * icon code (wii_popup) ends at 0x2FE0: these words would overwrite it. */
+	(void)idx; (void)v;
+	return;
+#endif
 	u32 a = RA_PM_PHYS + idx * 4u;
 	if (idx == PM_STAGE)
 		ra_pm_stage = v;
@@ -1622,6 +1628,9 @@ static void ra_parse_response(const u8 *buf)
 		 * disc-slot LED. The main loop steps the pattern one tick per
 		 * fire (see the VBI loop), so nothing blocks. */
 		ra_led_celebrate = 54;  /* 9 frames ON / 9 OFF x3 ≈ 0.9s at 60Hz */
+#if RA_LINK_NET
+		ra_extras_icon(EXTRA_ICON_TROPHY);   /* with the chime (wii_popup) */
+#endif
 	}
 }
 
@@ -1927,6 +1936,15 @@ static void rs_capture(void)
 	}
 	++ra_frame_counter;
 	frame = (ra_game_frame != 0) ? ra_game_frame : ra_frame_counter;
+	{	/* The game's processor changes memory behind this one's cache. Reading 32 KB
+		 * of our own (twice the cache) makes it drop its old copies, the normal way:
+		 * a short watchlist wouldn't push them out by itself. About 0.25 ms. */
+		static volatile u32 sink;
+		u32 k, sum = 0;
+		for (k = 0; k < 0x8000u; k += 32u)
+			sum += rs_buf[k];
+		sink = sum;
+	}
 	for (i = 0; i < count; i++)
 		rs_cur[i] = ra_read_ppc_byte(ra_watchlist[i]);
 
@@ -2111,8 +2129,10 @@ static u32 ra_poll_thread(void *arg)
 	 * kick retries up to ~3 s): its reappearance is the gate's "a game was
 	 * booted on this IOS" signal, so it must be cleared before the booter
 	 * can possibly write it. Plain MEM1 store — safe at any point. */
+#if !RA_LINK_NET   /* (no booter crumb there; codes may be: see ra_pm_put) */
 	*(volatile u32 *)RA_CRUMB_PHYS = 0;
 	os_sync_after_write((void *)RA_CRUMB_PHYS, 4);
+#endif
 
 #if RA_LINK_USB
 	/* First thing, game or not: on 38/56/57 this is what makes the adapter
@@ -2190,6 +2210,7 @@ static u32 ra_poll_thread(void *arg)
 			memcpy(last, id, 6);
 		}
 		Swi_LedOff();
+		ra_extras_start(id);
 		ra_sleep(5000);
 		ra_gate_changes = 0;
 		ra_gate_why = 3;
@@ -2395,6 +2416,9 @@ static u32 ra_poll_thread(void *arg)
 			 * Any failure or an empty table just leaves Phase C off —
 			 * the legacy ADDR_QUERY path is unaffected. */
 			ra_fetch_chain_table();
+#if RA_LINK_NET
+			ra_extras_icon(EXTRA_ICON_READY);
+#endif
 		}
 	}
 
@@ -2501,6 +2525,9 @@ static u32 ra_poll_thread(void *arg)
 			}
 #endif
 
+#if RA_LINK_NET
+			ra_extras_step();
+#endif
 			os_sync_before_read((void *)RA_VBI_COUNTER_PHYS, 4);
 			ctr = *(volatile u32 *)RA_VBI_COUNTER_PHYS;
 			now_tick = vi_read_hw_timer();
@@ -2522,7 +2549,8 @@ static u32 ra_poll_thread(void *arg)
 						ra_debug_send_always(msg, sizeof(msg) - 1);
 					}
 				}
-			} else if (diff_us > (FRAME_US * FALLBACK_FACTOR)) {
+			} else if (diff_us > (RA_LINK_NET && vbi_dead ? FRAME_US - 500u : FRAME_US * FALLBACK_FACTOR)) {
+				/* (Wi-Fi build: no frame counter at all = 60 checks a second) */
 				fire_now = 1;
 				/* Slow/dead hook (MadWorld-class games: the "VBI" hook is on
 				 * VISetNextFrameBuffer): after 0.5 s without a change, the
@@ -2669,7 +2697,7 @@ static u32 ra_poll_thread(void *arg)
 					else
 						Swi_LedOff();
 				}
-#if RA_TROPHY_OVERLAY
+#if RA_TROPHY_OVERLAY && !RA_LINK_NET   /* (extras.c: the icons) */
 				/* Mirror the LED phase to the PPC trophy flag EVERY frame
 				 * (robustness — a single lost write no longer blanks a whole
 				 * 9-frame window). on = current LED phase = ((cel+8)/9)&1.
@@ -2705,19 +2733,12 @@ static u32 ra_poll_thread(void *arg)
 			 * v==f means perfect vblank lock; v==0 means hook not
 			 * installed (running on fallback). */
 #if RA_LINK_NET
-			/* Cheat codes (cheat_scan.h): checked every 5 s, since codes can be
-			 * added mid-game. Once found, the app is told after every hello;
-			 * it switches hardcore off (pc_app/wiira.py). */
+			/* Cheat codes (extras.c looks every 5 s): once found, the app is told after
+			 * every hello; it switches hardcore off (pc_app/wiira.py). */
 			{
-				static u32 cheats, cheats_told_gen, last_scan_tick;
-				u32 st, id, last, gen;
-				if (cheats != CHEATS_FOUND &&
-				    (!last_scan_tick || vi_ticks_to_us(now_tick - last_scan_tick) > 5000000u)) {
-					last_scan_tick = now_tick ? now_tick : 1u;
-					cheats = cheat_scan();
-				}
-				gen = ra_net_peer(&st, &id, &last);
-				if (cheats == CHEATS_FOUND && gen != cheats_told_gen) {
+				static u32 cheats_told_gen;
+				u32 st, id, last, gen = ra_net_peer(&st, &id, &last);
+				if (ra_extras_cheats() && gen != cheats_told_gen) {
 					static const u8 msg[] = "CHEATS found: Gecko codes besides the frame counter are loaded";
 					cheats_told_gen = gen;
 					ra_debug_send_always(msg, sizeof(msg) - 1);

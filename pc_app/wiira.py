@@ -6,8 +6,8 @@ game's achievements with rcheevos (wiira_rc.dll), tells the Wii which memory to 
 evaluates every snapshot it sends. Casual (softcore) mode only.
 
 Double-click RA-WiiFi.exe (or run "python wiira.py" with no arguments): it signs you in the first
-time, asks for a game's hash the first time you play it, then tracks achievements. Drop a Wii .iso
-onto RA-WiiFi.exe to print its hash.
+time, then tracks achievements. The Wii sends the game's hash (made by the RA-WiiFi app on it); if
+it has none, the app asks for one. Drop a Wii .iso onto RA-WiiFi.exe to print its hash.
 
 usage:
   python wiira.py login                    sign in once (saves a token, not your password)
@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import ctypes as C
 import getpass
+import hashlib
+import gzip
+import http.client
 import json
 import os
 import queue
@@ -32,7 +35,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "1.3.0"
 UDP_PORT = 47830
 TCP_PORT = 47831
 HERE = Path(__file__).resolve().parent
@@ -59,12 +62,14 @@ CMD_DEBUG_LOG, CMD_RESET_CREDENTIALS, CMD_GET_CHAIN_CHUNK = 0x09, 0x0A, 0x0B
 CMD_SNAPSHOT_BATCH = 0x0C
 REC_FULL, REC_DELTA, REC_SAME = 0, 1, 2
 MAX_CATCH_UP = 10   # checks to run for one record when frames were missed (timers stay on time)
-EVT_NONE, EVT_ACHIEVEMENT, EVT_WATCHLIST_UPDATE = 0x00, 0x01, 0x02
+EVT_NONE, EVT_ACHIEVEMENT, EVT_WATCHLIST_UPDATE, EVT_WATCHLIST_APPEND = 0x00, 0x01, 0x02, 0x0B
 ST_GAME_LOADED, ST_ACTIVE = 0x06, 0x07
 DEVICE_ID = 0x52410001
+RC_NO_GAME_LOADED = -29   # rcheevos: RetroAchievements doesn't know the hash
 WARNING_ID = 101000001   # rcheevos: server notices posing as achievements (never submitted)
 CHUNK_ADDRS = 1024
 MAX_WATCH = 6144
+MAX_APPEND = 500   # addresses that fit in one reply (the module's reply buffer is 2 KB)
 PHASE_B = (CMD_SNAPSHOT, CMD_ADDR_RESPONSE, CMD_SNAPSHOT_BATCH)   # replies without the write-phase pad
 
 # Game ID -> hash, from wii-ra-adapter's main/wii_game_hashes.h (only entries with a real hash).
@@ -74,11 +79,14 @@ KNOWN_GAMES = {
 }
 
 _log_file = None
+notify = lambda what, **more: None   # noqa: E731  (the window, gui.py, listens here)
 
 
 def log(msg: str) -> None:
     line = time.strftime("%H:%M:%S ") + msg
-    print(line, flush=True)
+    if sys.stdout:
+        print(line, flush=True)
+    notify("log", text=line)
     if _log_file:
         _log_file.write(line + "\n")
         _log_file.flush()
@@ -152,16 +160,21 @@ DONE_CB = C.CFUNCTYPE(None, C.c_int, C.c_char_p, C.c_void_p, C.c_void_p)
 LOG_CB = C.CFUNCTYPE(None, C.c_char_p, C.c_void_p)
 
 
+def unzip(r) -> bytes:
+    body = r.read()
+    return gzip.decompress(body) if (r.headers.get("Content-Encoding") or "") == "gzip" else body
+
+
 def http_call(url: str, post: bytes | None, content_type: str | None) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=post, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(url, data=post, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
     if post is not None:
         req.add_header("Content-Type", content_type or "application/x-www-form-urlencoded")
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, r.read()
+            return r.status, unzip(r)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except (urllib.error.URLError, OSError):
+        return e.code, unzip(e)
+    except (urllib.error.URLError, OSError, EOFError, zlib.error, http.client.HTTPException):
         return -1, b""   # RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR: rc_client retries
 
 
@@ -182,7 +195,7 @@ class RC:
         d.wiira_next_event.argtypes = [C.POINTER(C.c_uint32)] * 3 + [C.c_char_p, C.c_int]
         d.wiira_hash_file.argtypes = [C.c_char_p, C.c_char_p]
         d.wiira_install_events.argtypes = [C.c_void_p]
-        for name in ("rc_client_do_frame", "rc_client_idle", "rc_client_unload_game"):
+        for name in ("rc_client_do_frame", "rc_client_idle", "rc_client_unload_game", "rc_client_reset"):
             getattr(d, name).argtypes = [C.c_void_p]
         d.rc_client_set_hardcore_enabled.argtypes = [C.c_void_p, C.c_int]
         d.rc_client_begin_login_with_password.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, DONE_CB, C.c_void_p]
@@ -297,6 +310,11 @@ class RC:
     def do_frame(self) -> None:
         self.dll.rc_client_do_frame(self.client)
 
+    def reset(self) -> None:
+        """The game was started again: progress inside achievements starts over, as in an emulator."""
+        self.dll.rc_client_reset(self.client)
+        self.cache_reset()
+
     def idle(self) -> None:
         self.dll.rc_client_idle(self.client)
 
@@ -400,6 +418,10 @@ class Session:
         self.last_report = time.monotonic()
         self.stream: dict | None = None  # stream state (hello version 2), kept across reconnects
         self.last_frame: int | None = None
+        self.wii_hash = ""               # from the hasher app's table on the Wii (hello version 3)
+        self.version = 1
+        self.gamecube = False
+        self.gid = ""
 
     # watchlist
     def grow(self, pend: list[tuple[int, int]]) -> int:
@@ -410,18 +432,41 @@ class Session:
                     self.wl.append(a)
                     self.wl_set.add(a)
                     added += 1
-        if len(self.wl) >= MAX_WATCH:
-            log(f"Warning: the watchlist is full ({MAX_WATCH} bytes); some achievements may not work")
         return added
+
+    def trim(self, pend: list[tuple[int, int]]) -> bool:
+        """The list only ever grows as pointers move. Before it gets full, start it over from what
+        is read now. True if that made room."""
+        if len(self.wl) + sum(max(1, s) for _, s in pend) <= MAX_WATCH:
+            return False
+        before = len(self.wl)
+        self.wl, self.wl_set = [], set()
+        self.grow(self.rc.addresses())
+        self.grow(pend)
+        if len(self.wl) >= MAX_WATCH and not self.settings.get("_full"):
+            self.settings["_full"] = True
+            log(f"Warning: the watchlist is full ({MAX_WATCH} bytes); some achievements may not work")
+        log(f"Dropped old addresses from the watchlist: {before} -> {len(self.wl)} bytes")
+        return True
 
     def handshake(self) -> bool:
         hello = self.link.recv(15)
         if not hello or hello[:4] != b"WRA1" or len(hello) < 10:
             log("The Wii didn't say hello; is it running the RA-WiiFi module?")
             return False
-        gid = hello[4:10].decode("ascii", "replace")
-        version = hello[10] if len(hello) > 10 else 1
-        log(f"Wii connected, game ID {gid}")
+        gid = self.gid = hello[4:10].decode("ascii", "replace")
+        self.version = version = hello[10] if len(hello) > 10 else 1
+        if version >= 3 and len(hello) >= 44:
+            self.wii_hash = hello[12:44].decode("ascii", "replace").lower()
+        self.gamecube = len(hello) >= 46 and hello[44:45] == b"G"   # Nintendont with the Wi-Fi link
+        log(f"Wii connected, {'GameCube ' if self.gamecube else ''}game ID {gid}")
+        if self.gamecube and hello[45]:
+            # The game is starting (not a dropped connection): nothing carries over from before.
+            self.settings.pop("_stream", None)
+            if gid == self.settings.get("_loaded_id"):
+                self.rc.reset()
+        if self.wii_hash and self.wii_hash != self.settings.get("_loaded_md5"):
+            self.settings.pop("_loaded_id", None)   # another version of the game
         st = self.settings.get("_stream")
         if version >= 2 and st and st["game"] == gid and gid == self.settings.get("_loaded_id"):
             # The same game after a dropped connection: carry on where the stream left off, with the
@@ -452,17 +497,39 @@ class Session:
             self.link.send(b"RDY1")
         return True
 
+    def start_over(self) -> bytes:
+        """The Wii started the same game again (a new stream): start the achievements over too."""
+        log("The game was started again")
+        self.rc.reset()
+        self.wl, self.wl_set = [], set()
+        self.grow(self.rc.addresses())
+        self.grow(self.rc.pending())
+        self.last_frame = None
+        return self.publish(self.seq + 1)
+
+    def nothing(self) -> None:
+        """No achievements for this game: say so once, and wait until the Wii goes away."""
+        self.link.send(b"NON1")
+        self.settings.pop("_retry", None)
+        while self.link.recv(1) is None and not self.settings.get("_retry") and not self.settings.get("_stop"):
+            self.rc.pump()
+            self.rc.idle()
+
     def save_stream(self) -> None:
         if self.stream is not None:
             self.stream.update(wl=self.wl, wl_set=self.wl_set, published=self.published, seq=self.seq)
 
     def load(self, gid: str) -> bool:
-        """Load the game's achievements. Interactive: ask again while the hash is unknown or
-        loads no achievements (an untested version of the game)."""
-        interactive = self.settings.get("_interactive")
-        md5 = self.settings.get("games", {}).get(gid) or KNOWN_GAMES.get(gid)
+        """Load the game's achievements. The Wii's own hash is the one to use: it was made from the
+        very game being played. Without one, a saved hash, or ask (again while the hash is unknown
+        or loads no achievements)."""
+        ask = self.settings.get("_interactive") and not self.wii_hash
+        md5 = self.wii_hash or self.settings.get("games", {}).get(gid) or KNOWN_GAMES.get(gid)
+        if self.version >= 3 and not self.wii_hash:
+            log(f"The Wii has no hash for {gid}. Open the RA-WiiFi app on it (Tools, Hash new games), "
+                "then start the game again")
         while True:
-            if not md5 and interactive and self.settings.get("_skipped") != gid:
+            if not md5 and ask and self.settings.get("_skipped") != gid:
                 md5 = ask_hash(gid)
                 if md5:
                     self.settings.setdefault("games", {})[gid] = md5
@@ -471,14 +538,15 @@ class Session:
                     self.settings["_skipped"] = gid   # don't ask again on every reconnect
             if not md5:
                 log(f"No RetroAchievements hash known for {gid}. Add it with: RA-WiiFi.exe add-game {gid} <hash>")
-                self.link.send(b"ERR1unknown game")
-                return False
+                return self.give_up(b"unknown game")
             log(f"Loading achievements for {gid} ({md5})...")
             r, err = self.rc.load_game(md5)
             if r != 0:
                 log(f"Could not load the game: {err} ({r})")
-                if not interactive:
-                    self.link.send(b"ERR1" + err.encode()[:200])
+                if r == RC_NO_GAME_LOADED and not ask:
+                    return self.give_up(err.encode()[:200])   # RetroAchievements doesn't know it
+                if not ask:
+                    self.link.send(b"ERR1" + err.encode()[:200])   # (the network: tried again)
                     return False
                 md5 = ""
                 continue
@@ -487,27 +555,41 @@ class Session:
             if s.num_core == 0:
                 log(f"RetroAchievements has no achievements for that hash ({title}). If it says "
                     "'Unsupported Game Version', that version of the game hasn't been tested with the "
-                    "set: use a hash from the supported list on the game's 'Supported Game Files' page.")
-                if interactive:
+                    "set: the game's 'Supported Game Files' page lists the versions that work.")
+                if ask:
                     md5 = ""
                     continue
+                if self.version >= 3:
+                    return self.give_up(b"no achievements")
             else:
                 log(f"{title} (RA game {gid_ra}): {s.num_unlocked}/{s.num_core} achievements unlocked"
                     + (f", {s.num_unsupported} unsupported" if s.num_unsupported else ""))
             self.settings["_loaded_id"] = gid
+            self.settings["_loaded_md5"] = md5
             self.settings.pop("_cheats", None)   # a new game: checked afresh
+            self.settings.pop("_full", None)
             return True
+
+    def give_up(self, why: bytes) -> bool:
+        notify("nothing", game=self.gid, md5=self.wii_hash, why=why.decode("utf-8", "replace"))
+        if self.version >= 3:
+            self.nothing()
+        else:
+            self.link.send(b"ERR1" + why)
+        return False
 
     def run(self) -> None:
         if not self.handshake():
             return
-        while True:
+        num, title = self.rc.game()
+        s = self.rc.summary()
+        notify("playing", gamecube=self.gamecube, game=self.gid, id=num, title=title, total=s.num_core, got=s.num_unlocked)
+        while not self.settings.get("_stop"):
             req = self.link.recv(30)
             self.rc.pump()
             if req is None:
-                self.rc.idle()
-                log("Nothing from the Wii for 30 s")
-                continue
+                # The module sends all the time: it's gone (switched off, or another game started).
+                raise ConnectionError("nothing for 30 s")
             self.link.send(self.answer(req))
             if time.monotonic() - self.last_report > 60:
                 self.last_report = time.monotonic()
@@ -574,6 +656,25 @@ class Session:
         notify = struct.pack(">HHH", n, max(1, (n + CHUNK_ADDRS - 1) // CHUNK_ADDRS), self.seq)
         return esp_header(self.status, EVT_WATCHLIST_UPDATE, 0, notify)
 
+    def update(self, pend: list[tuple[int, int]]) -> bytes | None:
+        """rcheevos needs these addresses too. The reply that gets them to the Wii, or None if they
+        are all watched already. A few go in the reply itself, so the Wii reads them from its next
+        frame on; for more it fetches the whole list."""
+        if self.trim(pend):
+            return self.publish(self.seq + 1)
+        n = len(self.wl)
+        if not self.grow(pend):
+            return None
+        new = self.wl[n:]
+        if self.version < 2 or len(new) > MAX_APPEND or self.published != self.wl[:n]:
+            return self.publish(self.seq + 1)
+        self.seq = (self.seq + 1) & 0xFFFF
+        self.published = list(self.wl)
+        self.update_at = time.monotonic()
+        self.save_stream()
+        return esp_header(self.status, EVT_WATCHLIST_APPEND, 0,
+                          struct.pack(f">HH{len(new)}I", self.seq, len(new), *new))
+
     def snapshot(self, req: bytes) -> bytes:
         if len(req) < 20:
             return esp_header(self.status)
@@ -581,7 +682,7 @@ class Session:
         values = req[20:20 + count]
         if len(values) != count:
             values = b""   # (short request: treated as a list mismatch)
-        rep = self.check(frame, wl_seq, values, catch_up=False)
+        rep = self.check(frame, wl_seq, values, catch_up=self.gamecube)
         return rep if rep is not None else self.reply()
 
     def check(self, frame: int, wl_seq: int, values: bytes, catch_up: bool = True) -> bytes | None:
@@ -596,9 +697,10 @@ class Session:
         self.update_at = 0.0
         self.status = ST_ACTIVE
         self.rc.cache_put(self.published, values)
-        if self.grow(self.rc.pending()):
-            self.deferred += 1   # a pointer moved: fetch the new addresses before evaluating
-            return self.publish(self.seq + 1)
+        out = self.update(self.rc.pending())
+        if out is not None:
+            self.deferred += 1   # a pointer moved: get the new addresses before evaluating
+            return out
         n = 1
         if catch_up and self.last_frame is not None and 0 < frame - self.last_frame:
             n = min(frame - self.last_frame, MAX_CATCH_UP)   # frames the Wii missed: keep timers on time
@@ -616,9 +718,12 @@ class Session:
         if st is None or len(req) < 14:
             return self.reply()
         sid, first, n = struct.unpack(">IIH", req[4:14])
-        if sid != st["id"]:
-            st.update(id=sid, last_seq=0, vals=None)   # a new stream (the module started again)
         out = None
+        if sid != st["id"]:
+            again = st["id"] != 0
+            st.update(id=sid, last_seq=0, vals=None)   # a new stream (the module started again)
+            if again:
+                out = self.start_over()
         off = 14
         for i in range(n):
             if off + 2 > len(req):
@@ -658,7 +763,7 @@ class Session:
                 wl_seq, vals = st["wl_seq"], st["vals"]
             st.update(vals=vals, wl_seq=wl_seq, last_seq=seq)
             if out is None:
-                out = self.check(frame, wl_seq, vals)
+                out = self.check(frame, wl_seq, vals)   # (addresses added: the rest wait for them)
             else:
                 self.deferred += 1   # after a refetch request: these use the old list
         self.save_stream()
@@ -671,6 +776,7 @@ class Session:
             elif etype == 1:
                 log(f"*** Achievement unlocked: {text} ({points} points)")
                 self.unlocks.append((eid, text.split(" - ")[0]))
+                notify("unlock", id=self.rc.game()[0], ach=eid, title=text.split(" - ")[0], points=points)
             elif etype == 16:
                 log(f"Server error: {text}")
             elif etype == 15:
@@ -682,6 +788,10 @@ class Session:
             eid, title = self.unlocks.pop(0)
             t = title.encode("utf-8")[:120]
             return esp_header(self.status, EVT_ACHIEVEMENT, len(self.unlocks), struct.pack(">IB", eid, len(t)) + t)
+        if self.settings.pop("_test", None):     # Tools, "Test trophy": only the Wii hears about it
+            log("Sent a test trophy to the Wii (not an unlock)")
+            notify("tested")
+            return esp_header(self.status, EVT_ACHIEVEMENT, 0, struct.pack(">IB", 0, 4) + b"Test")
         return esp_header(self.status)
 
 
@@ -727,10 +837,41 @@ def cmd_add_game(gid: str, md5: str) -> int:
     return 0
 
 
+def hash_game(path: str) -> tuple[str, str]:
+    """A Wii .iso or .wbfs file, or a GameCube .iso: its game ID and RetroAchievements hash."""
+    if not getattr(sys, "frozen", False):
+        sys.path.insert(1, str(HERE.parent / "wii_hasher"))
+    import wii_hash
+    disc = (wii_hash.WbfsDisc if path.lower().endswith(".wbfs") else wii_hash.IsoDisc)(path)
+    gid = disc.read(0, 6).decode("ascii", "replace")
+    if not (gid.isalnum() and gid.isupper()):
+        raise ValueError("not a Wii game")
+    if disc.read(0x1C, 4) == b"\xc2\x33\x9f\x3d":
+        return gid, gamecube_hash(disc.read)
+    if disc.read(0x18, 4) != b"\x5d\x1c\x9e\xa3":
+        raise ValueError("not a Wii or GameCube game")
+    return gid, wii_hash.ra_hash(disc)
+
+
+def gamecube_hash(read) -> str:
+    """rcheevos' rc_hash_gamecube: the disc's header and loader, then each part of the main program."""
+    body, trailer = struct.unpack(">II", read(0x2454, 8))
+    h = hashlib.md5(read(0, min(0x2460 + body + trailer, 1 << 20)))
+    dol = struct.unpack(">54I", read(struct.unpack(">I", read(0x420, 4))[0], 0xD8))
+    for offset, size in zip(dol[:18], dol[36:]):
+        if size:
+            h.update(read(offset, size))
+    return h.hexdigest()
+
+
 def cmd_hash(path: str) -> int:
-    h = RC().hash_file(path)
-    print(h or "could not hash that file (a Wii .iso is needed; .wbfs isn't supported)")
-    return 0 if h else 1
+    try:
+        gid, md5 = hash_game(path)
+    except (OSError, ValueError, IndexError, struct.error) as e:
+        print(f"could not hash that file (a Wii .iso or .wbfs, or a GameCube .iso, is needed): {e}")
+        return 1
+    print(f"{gid} {md5}")
+    return 0
 
 
 def cmd_run(ip: str | None, interactive: bool = False) -> int:
@@ -740,10 +881,16 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
     rc = signed_in_rc(settings)
     if not rc:
         return 1
+    return track(rc, settings, ip)
+
+
+def track(rc: RC, settings: dict, ip: str | None = None) -> int:
+    """Find the Wii and follow the game on it, until settings["_stop"]."""
     settings.pop("_loaded_id", None)
-    log("Looking for the Wii (start a game with the RA-WiiFi cIOS)...")
+    log("Looking for the Wii (start a game with the RA-WiiFi cIOS or Nintendont + RA-WiiFi)...")
+    notify("looking")
     refused_since = 0.0
-    while True:
+    while not settings.get("_stop"):
         target = ip
         if not target:
             found = discover(also=tuple(x for x in [settings.get("last_ip")] if x))
@@ -754,12 +901,12 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
             target = found[0][0]
         try:
             sock = socket.create_connection((target, TCP_PORT), timeout=3)
-        except OSError:
+        except OSError as e:
             now = time.monotonic()
             if not refused_since:
                 refused_since = now
             elif refused_since > 0 and now - refused_since > 10:
-                log(f"Found the Wii at {target}, but it isn't taking a connection yet; "
+                log(f"Found the Wii at {target}, but it isn't taking a connection yet ({e}); "
                     "its Wi-Fi is probably recovering (usually within 1-3 minutes)")
                 refused_since = -1.0   # said once until the next connection
             rc.pump()
@@ -768,57 +915,55 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
             continue
         refused_since = 0.0
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):   # notice a Wii that was switched off or reset
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10000, 2000))
         if settings.get("last_ip") != target:
             settings["last_ip"] = target
             save_settings(settings)
+        settings.pop("_test", None)
         log(f"Connected to the Wii at {target}")
+        notify("connected")
         try:
             Session(rc, Link(sock), settings).run()
         except (ConnectionError, OSError) as e:
             log(f"Lost the Wii ({e}); reconnecting")
         finally:
             sock.close()
+        notify("looking")
         time.sleep(1)
-
-
-def interactive() -> int:
-    """Double-clicked: sign in if needed, then run; keep the window open on the way out."""
-    print(f"RA-WiiFi {VERSION}: RetroAchievements for your Wii over Wi-Fi (casual mode)\n")
-    try:
-        while not load_settings().get("token"):
-            print("First, sign in to RetroAchievements (only a login token is kept).")
-            cmd_login()
-            print()
-        return cmd_run(None, interactive=True)
-    except KeyboardInterrupt:
-        return 0
-    except Exception as e:   # show it rather than closing the window
-        print(f"\nError: {e}")
-        input("Press Enter to close.")
-        return 1
-
-
-def drop_hash(path: str) -> int:
-    """An .iso dropped on the exe: print its hash and offer to save it under a game ID."""
-    print(f"Hashing {path} ...")
-    h = RC().hash_file(path)
-    if not h:
-        print("Couldn't hash that file (a Wii .iso is needed; .wbfs isn't supported).")
-    else:
-        print(f"RetroAchievements hash: {h}")
-        gid = input("Game ID to save it under (6 characters, e.g. SSPE52; Enter to skip): ").strip().upper()
-        if len(gid) == 6:
-            cmd_add_game(gid, h)
-    input("Press Enter to close.")
     return 0
+
+
+def window(path: str | None = None) -> int:
+    """Double-clicked, or a game file dropped on the exe: the graphical app (gui.py)."""
+    if os.name == "nt":                      # only one: two would take turns with the Wii
+        k = C.WinDLL("kernel32", use_last_error=True)
+        window.only = k.CreateMutexW(None, False, "RA-WiiFi window")
+        if C.get_last_error() == 183 and not path:
+            u = C.windll.user32
+            u.FindWindowW.restype = C.c_void_p
+            h = C.c_void_p(u.FindWindowW(None, "RA-WiiFi"))
+            u.ShowWindow(h, 9)
+            u.SetForegroundWindow(h)
+            return 0
+    import gui
+    return gui.main(path)
+
+
+def console() -> None:
+    """The exe has no console of its own: with a command, write to the one it was started from."""
+    if sys.stdout is None and os.name == "nt" and C.windll.kernel32.AttachConsole(-1):
+        sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        sys.stdin = open("CONIN$", encoding="utf-8")
 
 
 def main(argv: list[str]) -> int:
     migrate_appdir()
     if not argv:
-        return interactive()
+        return window()
     if len(argv) == 1 and os.path.isfile(argv[0]):
-        return drop_hash(argv[0])
+        return window(argv[0])
+    console()
     if argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
@@ -839,4 +984,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    import wiira                             # (the window uses this module too: one copy)
+    sys.exit(wiira.main(sys.argv[1:]))

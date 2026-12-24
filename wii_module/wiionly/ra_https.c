@@ -266,6 +266,17 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	br_sslio_init(&t->ioc, &t->cc.eng, io->read, io->ctx, io->write, io->ctx);
 
 	res->stage = 2;
+#ifdef RA_HTTPS_GET                      /* (the hasher app: body NULL = GET, for pictures) */
+	if (!body) {
+		if (write_str(&t->ioc, "GET ") < 0 || write_str(&t->ioc, path) < 0 ||
+		    write_str(&t->ioc, " HTTP/1.0\r\nHost: ") < 0 || write_str(&t->ioc, host) < 0 ||
+		    write_str(&t->ioc, "\r\nUser-Agent: ") < 0 || write_str(&t->ioc, user_agent) < 0 ||
+		    write_str(&t->ioc, "\r\nConnection: close\r\n\r\n") < 0 || br_sslio_flush(&t->ioc) < 0) {
+			res->br_err = br_ssl_engine_last_error(&t->cc.eng);
+			return -2;
+		}
+	} else
+#endif
 	if (write_str(&t->ioc, "POST ") < 0 || write_str(&t->ioc, path) < 0 ||
 	    write_str(&t->ioc, " HTTP/1.0\r\nHost: ") < 0 || write_str(&t->ioc, host) < 0 ||
 	    write_str(&t->ioc, "\r\nUser-Agent: ") < 0 || write_str(&t->ioc, user_agent) < 0 ||

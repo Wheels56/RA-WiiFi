@@ -1,4 +1,4 @@
-/* RA-WiiFi game hasher (Homebrew Channel app).
+/* The RA-WiiFi app (Homebrew Channel).
  *
  * Finds the games USB Loader GX can start: /wbfs on the SD card and on a USB
  * drive (FAT32 or NTFS; .wbfs, split .wbf1..., or .iso), WBFS partitions, and the
@@ -13,7 +13,10 @@
  * that lets the module check achievements once per game frame, and the on-screen
  * icons (loading, ready, unlocked). It goes on the SD card, and on the USB drive
  * when USB Loader GX is installed there. RA-WiiFi's own older files are replaced;
- * a .gct that holds other codes is left alone. */
+ * a .gct that holds other codes is left alone.
+ *
+ * The Wii tab shows the games you've played and your achievements in them
+ * (ra_data.c fetches them, ui.c draws them); the rest is under Tools. */
 #include <gccore.h>
 #include <wiiuse/wpad.h>
 #include <errno.h>
@@ -24,15 +27,23 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ogc/lwp_watchdog.h>
 #include "drives.h"
 #include "login.h"
 #include "setup.h"
+#include "gfx.h"
+#include "net.h"
+#include "ra_data.h"
+#include "ui.h"
 #include "../../wii_popup/popup_gct.h"   /* the code file, as words (big-endian like the Wii) */
 
 #define NAND_PATH "/shared2/rawifi.txt"
 #define MAX_GAMES 512
+#define printf ui_printf                   /* text goes to the panel in Tools */
 
-static void *xfb;
+static void *xfb[2];
+static int g_shown;                        /* a new picture was given to the TV since the last refresh */
+static int g_back;                         /* the picture not on the TV now */
 static GXRModeObj *rmode;
 
 typedef struct { char id[7]; unsigned ver; char hash[33]; long ra; } entry;   /* ra: RA game ID with RA's flags, 0 = not checked */
@@ -176,43 +187,113 @@ static void save_copy(void)
 }
 
 /* ---- screen and buttons ---- */
-static void progress(int pct) { printf("\r      %3d%%", pct); fflush(stdout); }
-
-u32 hasher_buttons(void)
+static void progress(int pct)
 {
-	u32 w, g;
-	WPAD_ScanPads();
-	PAD_ScanPads();
-	w = WPAD_ButtonsDown(0);
-	g = PAD_ButtonsDown(0);
-	if (g & PAD_BUTTON_A) w |= WPAD_BUTTON_A;
-	if (g & PAD_BUTTON_START) w |= WPAD_BUTTON_HOME;
-	if (g & PAD_TRIGGER_Z) w |= WPAD_BUTTON_PLUS;
-	if (g & PAD_TRIGGER_L) w |= WPAD_BUTTON_MINUS;
-	if (g & PAD_BUTTON_B) w |= WPAD_BUTTON_B;
-	if (g & PAD_BUTTON_Y) w |= WPAD_BUTTON_1;
-	if (g & PAD_BUTTON_X) w |= WPAD_BUTTON_2;
-	if (g & PAD_BUTTON_UP) w |= WPAD_BUTTON_UP;
-	if (g & PAD_BUTTON_DOWN) w |= WPAD_BUTTON_DOWN;
-	if (g & PAD_BUTTON_LEFT) w |= WPAD_BUTTON_LEFT;
-	if (g & PAD_BUTTON_RIGHT) w |= WPAD_BUTTON_RIGHT;
-	return w;
+	static int last = -1;
+	if (pct != last) printf("\r%3d%%", last = pct);
 }
 
-static u32 wait_button(void)
+static u32 buttons(u32 w, u32 g)
 {
-	u32 b;
-#ifdef TEST_DRIVE_ON_SD
-	static const u32 press[] = { WPAD_BUTTON_MINUS, 1, WPAD_BUTTON_MINUS, 1, WPAD_BUTTON_A, 1, WPAD_BUTTON_B, 1, WPAD_BUTTON_PLUS, 1 };   /* (test/: no one at the buttons) */
-	static u32 k;
-	char p[32];
-	FILE *f;
-	snprintf(p, sizeof p, "usb1:/shot%u.bin", (unsigned)k & 15);
-	if ((f = fopen(p, "wb"))) { fwrite(xfb, 1, 640 * 480 * 2, f); fclose(f); }
-	if (k < sizeof press / sizeof press[0]) return press[k++];
-#endif
-	while (!(b = hasher_buttons())) VIDEO_WaitVSync();
+	u32 b = 0;
+	if (w & WPAD_BUTTON_A || g & PAD_BUTTON_A) b |= UI_A;
+	if (w & WPAD_BUTTON_B || g & PAD_BUTTON_B) b |= UI_B;
+	if (w & WPAD_BUTTON_1 || g & PAD_BUTTON_Y) b |= UI_1;
+	if (w & WPAD_BUTTON_2 || g & PAD_BUTTON_X) b |= UI_2;
+	if (w & WPAD_BUTTON_PLUS || g & PAD_TRIGGER_Z) b |= UI_PLUS;
+	if (w & WPAD_BUTTON_MINUS || g & PAD_TRIGGER_L) b |= UI_MINUS;
+	if (w & WPAD_BUTTON_HOME || g & PAD_BUTTON_START) b |= UI_HOME;
+	if (w & WPAD_BUTTON_UP || g & PAD_BUTTON_UP) b |= UI_UP;
+	if (w & WPAD_BUTTON_DOWN || g & PAD_BUTTON_DOWN) b |= UI_DOWN;
+	if (w & WPAD_BUTTON_LEFT || g & PAD_BUTTON_LEFT) b |= UI_LEFT;
+	if (w & WPAD_BUTTON_RIGHT || g & PAD_BUTTON_RIGHT) b |= UI_RIGHT;
 	return b;
+}
+
+#ifdef TEST_DRIVE_ON_SD
+static u32 test_button(void);
+#endif
+
+void app_frame(ui_in *in)
+{
+	static u32 held_for;
+	const u32 arrows = UI_UP | UI_DOWN | UI_LEFT | UI_RIGHT;
+	u32 held;
+	ir_t ir;
+	VIDEO_WaitVSync();
+	g_shown = 0;
+	WPAD_ScanPads();
+	PAD_ScanPads();
+	in->down = buttons(WPAD_ButtonsDown(0), PAD_ButtonsDown(0));
+	held = buttons(WPAD_ButtonsHeld(0), PAD_ButtonsHeld(0)) & arrows;
+	held_for = held ? held_for + 1 : 0;
+	if (held_for > 24 && held_for % 5 == 0) in->down |= held;      /* holding an arrow repeats it */
+	memset(&ir, 0, sizeof ir);
+	WPAD_IR(0, &ir);
+	in->point = ir.valid;
+	in->x = in->point ? (int)ir.x : 0;
+	in->y = in->point ? (int)ir.y : 0;
+#ifdef TEST_DRIVE_ON_SD
+	in->down |= test_button();
+#endif
+}
+
+/* RGB to the TV's format (two pixels share their colour), then the pointer on top */
+void app_show(const ui_in *in)
+{
+	const u32 *s = g_scr;
+	u32 *d = (u32 *)MEM_K1_TO_K0(xfb[g_back]);
+	int i, x, y;
+	if (g_shown) VIDEO_WaitVSync();               /* (the other picture is still on its way out) */
+	for (i = 0; i < SCR_W * SCR_H / 2; i++, s += 2) {
+		int r0 = s[0] >> 16 & 255, g0 = s[0] >> 8 & 255, b0 = s[0] & 255, r1 = s[1] >> 16 & 255, g1 = s[1] >> 8 & 255, b1 = s[1] & 255;
+		int r = r0 + r1, g = g0 + g1, b = b0 + b1;
+		d[i] = (u32)((66 * r0 + 129 * g0 + 25 * b0 + 4224) >> 8) << 24 | (u32)((-38 * r - 74 * g + 112 * b + 65792) >> 9) << 16 |
+		       (u32)((66 * r1 + 129 * g1 + 25 * b1 + 4224) >> 8) << 8 | (u32)((112 * r - 94 * g - 18 * b + 65792) >> 9);
+	}
+	if (in->point)
+		for (y = -9; y <= 9; y++)
+			for (x = -4; x <= 4; x++) {              /* a white dot with a dark edge */
+				int q = x * 2 * (g_w == 640 ? 2 : 3) / 2, X = in->x * 320 / g_w + x, Y = in->y + y, m = q * q + y * y;
+				if (m <= 81 && X >= 0 && X < 320 && Y >= 0 && Y < SCR_H) d[Y * 320 + X] = m > 40 ? 0x20802080 : 0xEB80EB80;
+			}
+	DCFlushRange(d, SCR_W * SCR_H * 2);
+	VIDEO_SetNextFramebuffer(xfb[g_back]);
+	VIDEO_Flush();
+	g_back ^= 1;
+	g_shown = 1;
+}
+
+#ifdef TEST_DRIVE_ON_SD                        /* (test/: no one at the buttons) */
+#include "../test/buttons.h"
+#endif
+
+/* ---- the background thread (ra_data.c's work) ---- */
+static mutex_t g_mdata, g_mfiles;
+static lwp_t g_worker, g_disk;
+static volatile int g_stop, g_stopped;
+void data_lock(void) { LWP_MutexLock(g_mdata); }
+void data_unlock(void) { LWP_MutexUnlock(g_mdata); }
+void files_lock(void) { LWP_MutexLock(g_mfiles); }
+void files_unlock(void) { LWP_MutexUnlock(g_mfiles); }
+#ifdef TEST_SERVER
+int data_account(char *u, int cap, char *t, int tcap) { snprintf(t, tcap, "x"); return snprintf(u, cap, "Player"); }
+#else
+int data_account(char *u, int cap, char *t, int tcap) { return hasher_account(u, cap, t, tcap); }
+#endif
+uint32_t data_today(void) { return (uint32_t)(time(NULL) / 86400); }
+
+static void *work(void *arg)               /* arg: 0 = the network, else saved pictures */
+{
+	while (!g_stop) if (!(arg ? data_disk_step() : data_step())) usleep(arg ? 20000 : 50000);
+	data_lock(); g_stopped++; data_unlock();
+	return 0;
+}
+
+void app_status(char *o, int cap)
+{
+	snprintf(o, cap, "Games in the table: %d\nSD card: %s\nUSB drive: %s\n%s%s", g_n, g_have_sd ? "yes" : "none", g_usb_note,
+	         g_user[0] ? "Signed in as " : "Not signed in", g_user);
 }
 
 static void hash_disc(void);
@@ -225,10 +306,10 @@ static void setup_cios(void)
 	char p[64];
 	struct stat st;
 	int k, r;
-	printf("\x1b[2J\x1b[2;0H  Setting up the d2x cIOS Installer...\n\n");
+	printf("Setting up the d2x cIOS Installer...\n\n");
 	if (*(vu16 *)0xCD8005A0 == 0xCAFE) {
-		printf("  This is a Wii U. RA-WiiFi hasn't been tested on one, so this stops here.\n\n  Press any button.\n");
-		wait_button();
+		printf("  This is a Wii U. RA-WiiFi hasn't been tested on one, so this stops here.\n");
+		ui_wait();
 		return;
 	}
 	for (k = 0; (root = drives_save_root(k)); k++) {
@@ -238,8 +319,8 @@ static void setup_cios(void)
 	if (!root) {
 		printf("  The d2x cIOS Installer isn't on the SD card.\n\n");
 		printf("  On a PC, unzip d2x-v11-beta3.zip onto the card, then try again:\n");
-		printf("  github.com/wiidev/d2x-cios/releases\n\n  Press any button.\n");
-		wait_button();
+		printf("  github.com/wiidev/d2x-cios/releases\n");
+		ui_wait();
 		return;
 	}
 	r = setup_installer(root);
@@ -249,15 +330,13 @@ static void setup_cios(void)
 		printf("  Next, back in the Homebrew Channel:\n");
 		printf("  1. If you have no NAND backup, make one with BootMii first.\n");
 		printf("  2. Open the d2x cIOS Installer and choose:\n");
-		printf("       cIOS      d2x-v11-beta3-ra\n");
-		printf("       base      56\n");
-		printf("       slot      an EMPTY one, such as 246 (not 248 to 251)\n");
-		printf("       revision  65535\n");
-		printf("  3. In USB Loader GX, set each game's Game IOS to Custom, and\n");
-		printf("     Custom Game IOS to that slot.\n");
+		printf("cIOS: d2x-v11-beta3-ra\n");
+		printf("base: 56\n");
+		printf("slot: an EMPTY one, such as 246 (not 248 to 251)\n");
+		printf("revision: 65535\n");
+		printf("  3. In USB Loader GX, set each game's Game IOS to Custom, and Custom Game IOS to that slot.\n");
 	}
-	printf("\n  Press any button.\n");
-	wait_button();
+	ui_wait();
 }
 
 static const char *ra_status(long ra, long *game)
@@ -273,7 +352,7 @@ static const char *ra_status(long ra, long *game)
 static void check_games(void)
 {
 	int i, ok = 0;
-	printf("\x1b[2J\x1b[2;0H  Checking %d games with RetroAchievements...\n\n", g_n);
+	printf("Checking %d games with RetroAchievements...\n\n", g_n);
 	for (i = 0; i < g_n; i++) {
 		long game;
 		const char *st;
@@ -288,53 +367,66 @@ static void check_games(void)
 	printf("\n  %d of %d have achievements on RA.\n", ok, g_n);
 	save_copy();
 	if (save_nand()) printf("  (couldn't update the NAND table)\n");
-	printf("\n  Press any button.\n");
-	wait_button();
+	ui_wait();
 }
 
 int main(int argc, char **argv)
 {
+	int wide, tool, i;
 	(void)argc; (void)argv;
 	VIDEO_Init();
-	WPAD_Init();
 	PAD_Init();
+	WPAD_Init();
 	rmode = VIDEO_GetPreferredMode(NULL);
-	xfb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(rmode));
-	console_init(xfb, 20, 20, rmode->fbWidth, rmode->xfbHeight, rmode->fbWidth * VI_DISPLAY_PIX_SZ);
+	wide = CONF_GetAspectRatio() == CONF_ASPECT_16_9;
+	gfx_init(wide);
+	WPAD_SetDataFormat(WPAD_CHAN_0, WPAD_FMT_BTNS_ACC_IR);
+	WPAD_SetVRes(WPAD_CHAN_0, g_w, SCR_H);
+	if (rmode->xfbHeight > SCR_H) {                /* PAL's taller picture: 480 lines in the middle */
+		rmode->viYOrigin += (rmode->viHeight - SCR_H) / 2;
+		rmode->viHeight = rmode->xfbHeight = rmode->efbHeight = SCR_H;
+	}
+	for (i = 0; i < 2; i++) {
+		xfb[i] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(rmode));
+		VIDEO_ClearFrameBuffer(rmode, xfb[i], COLOR_BLACK);
+	}
 	VIDEO_Configure(rmode);
-	VIDEO_SetNextFramebuffer(xfb);
+	VIDEO_SetNextFramebuffer(xfb[1]);
 	VIDEO_SetBlack(FALSE);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
 	if (rmode->viTVMode & VI_NON_INTERLACE) VIDEO_WaitVSync();
 
-	printf("\x1b[2;0H");
-	printf("  RA-WiiFi game hasher\n\n");
-	printf("  Looking for the SD card and USB drives...\n");
+	LWP_MutexInit(&g_mdata, true);
+	LWP_MutexInit(&g_mfiles, true);
+	net_start();
+	gfx_text(40, 220, FONT_TITLE, 0xEEEEEE, "RA-WiiFi");
+	gfx_text(40, 250, FONT_TEXT, 0xC8C8C8, "Looking for the SD card and USB drives\xE2\x80\xA6");
+	{ static const ui_in none; app_show(&none); }
 	drives_start();
 	ISFS_Initialize();
 	load_nand();
-	for (;;) {
-		char who[64];
-		u32 b;
-		printf("\x1b[2J\x1b[2;0H  RA-WiiFi game hasher\n\n");
-		if (hasher_signed_in(who, sizeof who)) printf("  Signed in as %s.\n", who);
-		else printf("  Not signed in yet (press 1).\n");
-		printf("  %d games in the table.\n\n", g_n);
-		printf("  SD card: %s    USB drive: %s\n\n", g_have_sd ? "yes" : "none", g_usb_note);
-		printf("  A: hash new games (SD and USB)       +/Z: rehash them all\n");
-		printf("  B: hash the disc in the drive\n");
-		printf("  -/L: set up the cIOS (first time, or after an update)\n");
-		printf("  1/Y: sign in to RetroAchievements    2/X: check games with RA\n");
-		printf("  HOME/START: exit\n\n");
-		b = wait_button();
-		if (b & WPAD_BUTTON_HOME) break;
-		if (b & WPAD_BUTTON_MINUS) { setup_cios(); continue; }
-		if (b & WPAD_BUTTON_1) { hasher_login(); continue; }
-		if (b & WPAD_BUTTON_2) { check_games(); continue; }
-		if (b & WPAD_BUTTON_B) { hash_disc(); continue; }
-		if (b & (WPAD_BUTTON_A | WPAD_BUTTON_PLUS)) hash_games(!!(b & WPAD_BUTTON_PLUS));
+	data_start(drives_save_root(0));
+	LWP_CreateThread(&g_worker, work, 0, 0, 128 * 1024, 40);
+	LWP_CreateThread(&g_disk, work, &g_disk, 0, 32 * 1024, 45);
+	while ((tool = ui_run()) != TOOL_EXIT) {
+		files_lock();                              /* the tools use the drives: no saving meanwhile */
+		switch (tool) {
+		case TOOL_HASH: hash_games(0); break;
+		case TOOL_REHASH: hash_games(1); break;
+		case TOOL_DISC: hash_disc(); break;
+		case TOOL_CHECK: check_games(); break;
+		case TOOL_SIGN_IN: hasher_login(); data_refresh(); break;
+		case TOOL_SETUP: setup_cios(); break;
+		}
+		files_unlock();
 	}
+	g_stop = 1;
+	for (i = 0; i < 180 && g_stopped < 2; i++) VIDEO_WaitVSync();
+	files_lock();
+#ifdef TEST_DRIVE_ON_SD
+	{ FILE *f = fopen("usb1:/bye.txt", "wb"); if (f) { fprintf(f, "worker stopped: %d\n", g_stopped); fclose(f); } }
+#endif
 	ISFS_Deinitialize();
 	drives_stop();
 	return 0;
@@ -369,8 +461,7 @@ static void save_all(int changed)
 	} else {
 		printf("  Nothing new: NAND table left as it was.\n");
 	}
-	printf("\n  Press any button.\n");
-	wait_button();
+	ui_wait();
 }
 
 /* A rehash only updates: games on a disc or a drive that isn't here stay in the table. */
@@ -381,10 +472,10 @@ static void hash_games(int rehash)
 	int i, n, changed = 0, failed = 0, full = 0;
 	s32 r;
 	memset(done, 0, sizeof done);
-	printf("\x1b[2J\x1b[2;0H  Looking for games...\n");
+	printf("Looking for games...\n");
 	drives_usb();
 	n = drives_games(files, MAX_FILES);
-	printf("  %d games found on the SD card and USB drive.\n\n", n);
+	printf("  %d game%s found on the SD card and USB drive.\n\n", n, n == 1 ? "" : "s");
 	for (i = 0; i < n; i++) {
 		image d;
 		entry *e;
@@ -424,15 +515,14 @@ static void hash_disc(void)
 	uint8_t hd[0x60];
 	char id[7], h[33];
 	int r;
-	printf("\x1b[2J\x1b[2;0H  Starting the disc (this can take a while)...\n");
+	printf("Starting the disc (this can take a while)...\n");
 	r = disc_open(&d);
 	if (!r && image_read(&d, 0, hd, sizeof hd)) r = -4;
 	if (r) {
 		if (r != -3) disc_stop();
 		printf("\n  Can't hash it: %s.\n", why[-r]);
 		if (g_disc_note[0]) printf("  (%s)\n", g_disc_note);
-		printf("\n  Press any button.\n");
-		wait_button();
+			ui_wait();
 		return;
 	}
 	memcpy(id, hd, 6); id[6] = 0;
@@ -442,8 +532,8 @@ static void hash_disc(void)
 	image_close(&d);
 	disc_stop();
 	if (r) {
-		printf("\r      failed (%d): is the disc clean?\n\n  Press any button.\n", r);
-		wait_button();
+		printf("\r      failed (%d): is the disc clean?\n", r);
+		ui_wait();
 		return;
 	}
 	printf("\r      %s\n\n", h);
