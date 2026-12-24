@@ -842,6 +842,33 @@ class SimTest(unittest.TestCase):
             pass
 
 
+class StallTest(unittest.TestCase):
+    def test_a_silence_is_explained(self):
+        """1.5 s without data, in which the Wii starts answering again half-way."""
+        lines, t0 = [], time.monotonic()
+        back = lambda *_: time.monotonic() - t0 > 1.1
+        saved = wiira.log, wiira.ping, wiira.ask_module, wiira.default_router
+        wiira.log, wiira.ping, wiira.ask_module = lines.append, lambda ip: ip == "router" or back(), back
+        wiira.default_router = lambda: "router"
+        a, b = socket.socketpair()
+        try:
+            link = wiira.Link(a)
+            watch = wiira.StallWatch(link, "wii")
+            watch.start()
+            time.sleep(1.5)
+            b.sendall(b"\0\1x")
+            self.assertEqual(link.recv(1), b"x")
+            time.sleep(0.6)              # (a short silence says nothing)
+            watch.stop()
+            watch.join(3)
+        finally:
+            wiira.log, wiira.ping, wiira.ask_module, wiira.default_router = saved
+            a.close()
+            b.close()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"for 1\.[5-7] s\. .*Wii \[ +\.+#+\.?\] module \[ +\.+#+\] router \[ +#+\]")
+
+
 class GameCubeTest(unittest.TestCase):
     """Nintendont with the Wi-Fi link: one snapshot per frame, and it says when a game is starting."""
 

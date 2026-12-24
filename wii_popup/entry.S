@@ -49,23 +49,28 @@ _start:
 	lmw 2,0x10(1)
 	addi 1,1,0xA0
 	blr
-/* register restore helpers gcc -Os calls (from r18 up is enough) */
-	.globl _restgpr_18_x
-_restgpr_18_x: lwz 18,-56(11)
-	.globl _restgpr_19_x
-_restgpr_19_x: lwz 19,-52(11)
-	.globl _restgpr_20_x
-_restgpr_20_x: lwz 20,-48(11)
-	.globl _restgpr_21_x
-_restgpr_21_x: lwz 21,-44(11)
-	.globl _restgpr_22_x
-_restgpr_22_x: lwz 22,-40(11)
-	.globl _restgpr_23_x
-_restgpr_23_x: lwz 23,-36(11)
-	.globl _restgpr_24_x
-_restgpr_24_x: lwz 24,-32(11)
-	.globl _restgpr_25_x
-_restgpr_25_x: lwz 25,-28(11)
+/* the chime (popup.c): where the game's calls go meanwhile */
+	.globl send_hook
+send_hook: li 3,0             /* "sent" */
+	blr
+	.globl send_over
+send_over: stwu 1,-0x80(1)    /* the instruction the branch replaced */
+	mtctr 6
+	bctr
+	.globl control_hook
+control_hook: mflr 0
+	bl 2f
+2:	mflr 12
+	mtlr 0
+	cmpwi 4,4                 /* play: resets the remote's decoder, so the chime has to start afresh too */
+	bne 1f
+	stb 4,(state+134-2b)(12)  /* c->hush */
+1:	lwz 12,(state+104-2b)(12) /* c->control */
+	addi 12,12,4
+	stwu 1,-0x600(1)
+	mtctr 12
+	bctr
+/* register restore helpers gcc -Os calls (from r26 up is enough) */
 	.globl _restgpr_26_x
 _restgpr_26_x: lwz 26,-24(11)
 	.globl _restgpr_27_x
@@ -91,8 +96,9 @@ popup_frame_end:
 state:	.ascii "RAWiiPop"
 	.space 8                  /* command, padding */
 	.incbin "icons/icons.bin", 0, 16      /* completes the cache line */
-started: .space 28                /* this processor's own */
-	.space 140                /* the chime's */
+started: .space 8                 /* this processor's own */
+	.long 0x80004000          /* where the search starts */
+	.space 148                /* the rest, and the chime's */
 /* the chime: k = 2 r cos(w) * 16384, start height, r^2 * 32768, first and last packet */
 	.macro note k, amp, r2, from, to
 	.hword \k, \amp, \r2

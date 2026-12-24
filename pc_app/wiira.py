@@ -413,6 +413,7 @@ class Link:
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
         self.buf = b""
+        self.heard = time.monotonic()    # when the Wii last sent something
 
     def send(self, data: bytes) -> None:
         self.sock.sendall(struct.pack(">H", len(data)) + data)
@@ -436,10 +437,127 @@ class Link:
             if not chunk:
                 raise ConnectionError("the Wii closed the connection")
             self.buf += chunk
+            self.heard = time.monotonic()
 
 
 def esp_header(status: int, evt: int = EVT_NONE, count: int = 0, data: bytes = b"") -> bytes:
     return struct.pack(">BBBBH", MAGIC_RESP, status, evt, count, len(data)) + data
+
+
+class StallWatch(threading.Thread):
+    """Finds out what a silence is. The Wii sends several times a second; when nothing arrives for a
+    while, this asks three things over and over until it does: the Wii itself (ping), the module on
+    it (the discovery question) and the router (ping). The log then shows who answered when:
+    - the Wii answers but no data comes: its Wi-Fi works, and its TCP is waiting to send again
+    - the Wii doesn't answer, the router does: the Wii's Wi-Fi is down
+    - the router doesn't answer either: it's this PC's network."""
+    QUIET = 0.7          # seconds without data that count as a stall
+    STEP = 0.25          # one mark in the log
+
+    def __init__(self, link: Link, ip: str) -> None:
+        super().__init__(daemon=True)
+        self.link, self.ip, self.over = link, ip, False
+
+    def stop(self) -> None:
+        self.over = True
+
+    def run(self) -> None:
+        try:
+            while not self.over:
+                time.sleep(0.05)
+                start = self.link.heard
+                if time.monotonic() - start > self.QUIET:
+                    self.stall(start)
+        except Exception as e:           # (only a diagnosis: never in the way of the game)
+            log(f"Stall watch stopped: {e!r}")
+
+    def stall(self, start: float) -> None:
+        tcp = tcp_info(self.link.sock)
+        asked: dict[str, list[tuple[float, bool]]] = {"Wii": [], "module": [], "router": []}
+        router = default_router()
+        asks = {"Wii": lambda: ping(self.ip), "module": lambda: ask_module(self.ip),
+                "router": lambda: bool(router) and ping(router)}
+
+        def going() -> bool:
+            return not self.over and self.link.heard == start
+
+        def worker(name: str) -> None:
+            while going():
+                t = time.monotonic()
+                try:
+                    ok = asks[name]()
+                except OSError:
+                    ok = False
+                asked[name].append((t - start, ok))
+                time.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
+
+        threads = [threading.Thread(target=worker, args=(n,), daemon=True) for n in asks]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        end = self.link.heard if self.link.heard != start else time.monotonic()
+        marks = []
+        for name, got in asked.items():
+            line = ""
+            for i in range(int((end - start) / self.STEP) + 1):
+                here = [ok for t, ok in got if i * self.STEP <= t < (i + 1) * self.STEP]
+                line += "#" if any(here) else "." if here else " "
+            marks.append(f"{name} [{line.rstrip()}]")
+        now = tcp_info(self.link.sock)
+        extra = ""
+        if tcp and now:
+            extra = f"; out of order {now[0] - tcp[0]}, sent again by the PC {now[1] - tcp[1]} bytes"
+        log(f"Stall: nothing from the Wii for {end - start:.1f} s{'' if self.link.heard != start else ' (connection over)'}. "
+            f"Answers (# yes, . no, {self.STEP} s each): " + " ".join(marks) + extra)
+
+
+def ping(ip: str, wait_ms: int = 400) -> bool:
+    if os.name != "nt":
+        return False
+    d = C.WinDLL("iphlpapi")
+    d.IcmpCreateFile.restype = C.c_void_p
+    h = C.c_void_p(d.IcmpCreateFile())
+    if h.value in (None, C.c_void_p(-1).value):
+        return False
+    try:
+        out = C.create_string_buffer(256)
+        n = d.IcmpSendEcho(h, C.c_uint32(struct.unpack("<I", socket.inet_aton(ip))[0]), b"RA-WiiFi", C.c_uint16(8),
+                           None, out, C.c_uint32(256), C.c_uint32(wait_ms))
+        return bool(n) and struct.unpack_from("<I", out, 4)[0] == 0   # IP_SUCCESS
+    finally:
+        d.IcmpCloseHandle(h)
+
+
+def ask_module(ip: str, wait: float = 0.4) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(wait)
+        s.sendto(b"WIIRA?", (ip, UDP_PORT))
+        return s.recvfrom(64)[0].startswith(b"WIIRA!")
+
+
+def default_router() -> str:
+    if os.name != "nt":
+        return ""
+    row = (C.c_uint32 * 14)()            # MIB_IPFORWARDROW: [3] = the next hop (nothing is sent)
+    if C.WinDLL("iphlpapi").GetBestRoute(C.c_uint32(0x08080808), C.c_uint32(0), row):
+        return ""
+    return socket.inet_ntoa(struct.pack("<I", row[3]))
+
+
+def tcp_info(sock: socket.socket) -> tuple[int, int] | None:
+    """(bytes that arrived out of order, bytes sent again) on this connection so far."""
+    if os.name != "nt":
+        return None
+    try:
+        version, out, got = C.c_uint32(0), C.create_string_buffer(136), C.c_uint32()
+        r = C.WinDLL("ws2_32").WSAIoctl(C.c_size_t(sock.fileno()), C.c_uint32(0xD8000027), C.byref(version), C.c_uint32(4),
+                                       out, C.c_uint32(136), C.byref(got), None, None)
+        if r or got.value < 80:
+            return None
+        return struct.unpack_from("<II", out, 64)   # TCP_INFO_v0: BytesReordered, BytesRetrans
+    except (OSError, ValueError):
+        return None
 
 
 class Session:
@@ -1057,10 +1175,14 @@ def track(rc: RC, settings: dict, ip: str | None = None) -> int:
         log(f"Connected to the Wii at {target}")
         notify("connected")
         try:
-            Session(rc, Link(sock), settings).run()
+            link = Link(sock)
+            watch = StallWatch(link, target)
+            watch.start()
+            Session(rc, link, settings).run()
         except (ConnectionError, OSError) as e:
             log(f"Lost the Wii ({e}); reconnecting")
         finally:
+            watch.stop()
             sock.close()
         notify("looking")
         time.sleep(1)
