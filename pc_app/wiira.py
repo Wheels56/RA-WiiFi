@@ -35,7 +35,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 UDP_PORT = 47830
 TCP_PORT = 47831
 HERE = Path(__file__).resolve().parent
@@ -1138,7 +1138,7 @@ def cmd_run(ip: str | None, interactive: bool = False) -> int:
 def track(rc: RC, settings: dict, ip: str | None = None) -> int:
     """Find the Wii and follow the game on it, until settings["_stop"]."""
     settings.pop("_loaded_id", None)
-    log("Looking for the Wii (start a game with the RA-WiiFi cIOS)...")
+    log("Looking for the Wii (start a game with the RA-WiiFi cIOS or Nintendont + RA-WiiFi)...")
     notify("looking")
     refused_since = 0.0
     while not settings.get("_stop"):

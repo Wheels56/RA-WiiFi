@@ -53,6 +53,12 @@ static const br_ec_impl ra_ec = {
 };
 #define RA_EC_ALL    ra_ec
 
+#ifdef RA_HTTPS_KEEP
+#define RA_CONNECTION "\r\nConnection: keep-alive\r\n"
+#else
+#define RA_CONNECTION "\r\nConnection: close\r\n"
+#endif
+
 typedef struct {
 	br_ssl_client_context  cc;
 	br_x509_minimal_context xc;
@@ -62,6 +68,9 @@ typedef struct {
 	 * the key exchange and certificate check (about a second of ARM time) */
 	br_ssl_session_parameters saved;
 	uint32_t                saved_ok;
+#ifdef RA_HTTPS_KEEP
+	uint32_t                open;      /* the connection of the last request is still good */
+#endif
 } tls_ctx;
 
 static const uint16_t suites[] = {
@@ -227,6 +236,9 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	size_t ll = 0;
 	int r, in_body = 0, stopped = 0, first = 1, gz = 0, gz_ret = -9;
 	long content_length = -1;
+#ifdef RA_HTTPS_KEEP
+	int server_closes = 0;
+#endif
 
 	res->stage = 1;
 	res->br_err = 0;
@@ -236,6 +248,13 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	res->resumed = 0;
 	res->gzip = 0;
 
+#ifdef RA_HTTPS_KEEP
+	res->open = 0;
+	res->reused = t->open;
+	t->open = 0;
+	if (res->reused)
+		goto connected;
+#endif
 	br_ssl_client_zero(&t->cc);
 	br_ssl_engine_set_versions(&t->cc.eng, BR_TLS12, BR_TLS12);
 	br_ssl_engine_set_suites(&t->cc.eng, suites, sizeof suites / sizeof suites[0]);
@@ -265,6 +284,9 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	}
 	br_sslio_init(&t->ioc, &t->cc.eng, io->read, io->ctx, io->write, io->ctx);
 
+#ifdef RA_HTTPS_KEEP
+connected:
+#endif
 	res->stage = 2;
 #ifdef RA_HTTPS_GET                      /* (the hasher app: body NULL = GET, for pictures) */
 	if (!body) {
@@ -282,7 +304,7 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	    write_str(&t->ioc, "\r\nUser-Agent: ") < 0 || write_str(&t->ioc, user_agent) < 0 ||
 	    write_str(&t->ioc, "\r\nContent-Type: ") < 0 || write_str(&t->ioc, content_type) < 0 ||
 	    (g_gz_window && write_str(&t->ioc, "\r\nAccept-Encoding: gzip") < 0) ||
-	    write_str(&t->ioc, "\r\nConnection: close\r\nContent-Length: ") < 0 ||
+	    write_str(&t->ioc, RA_CONNECTION "Content-Length: ") < 0 ||
 	    write_num(&t->ioc, (unsigned long)slen(body)) < 0 || write_str(&t->ioc, "\r\n\r\n") < 0 ||
 	    write_str(&t->ioc, body) < 0 || br_sslio_flush(&t->ioc) < 0) {
 		res->br_err = br_ssl_engine_last_error(&t->cc.eng);
@@ -319,6 +341,10 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 					parse_date(line + 5, res);
 				} else if (starts(line, "content-encoding:")) {
 					gz = g_gz_window && contains(line + 17, "gzip");
+#ifdef RA_HTTPS_KEEP
+				} else if (starts(line, "connection:")) {
+					server_closes = contains(line + 11, "close");
+#endif
 				} else if (starts(line, "content-length:")) {
 					const char *p = line + 15;
 					content_length = (long)num(&p);
@@ -375,6 +401,10 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 			if (sink(sink_ctx, (const char *)buf + i, (size_t)r - i))
 				stopped = 1;
 		}
+#ifdef RA_HTTPS_KEEP
+		if (in_body && content_length >= 0 && (long)res->body_bytes >= content_length)
+			break;                         /* all of it: the server won't close */
+#endif
 	}
 	res->br_err = br_ssl_engine_last_error(&t->cc.eng);
 	if (!in_body)
@@ -394,6 +424,10 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 		return -5;                     /* no length given, and the connection ended without TLS's
 		                                * close_notify (e.g. 31, an I/O error): cut off too */
 	res->stage = 5;
+#ifdef RA_HTTPS_KEEP
+	t->open = res->open = !server_closes && !stopped && content_length >= 0 && (long)res->body_bytes == content_length &&
+	                      res->br_err == BR_ERR_OK && (br_ssl_engine_current_state(&t->cc.eng) & BR_SSL_SENDAPP) != 0;
+#endif
 	{
 		br_ssl_session_parameters now;
 		br_ssl_engine_get_session_parameters(&t->cc.eng, &now);
@@ -404,6 +438,11 @@ static int post_once(void *ctx, const ra_io *io, const char *host, const char *p
 	}
 	return 0;
 }
+
+#ifdef RA_HTTPS_KEEP
+int  ra_https_is_open(void *ctx) { return (int)((tls_ctx *)ctx)->open; }
+void ra_https_forget(void *ctx)  { ((tls_ctx *)ctx)->open = 0; }
+#endif
 
 int ra_https_post(void *ctx, const ra_io *io, const char *host, const char *path,
                   const char *user_agent, const char *content_type, const char *body,

@@ -1,4 +1,4 @@
-/* The player's Wii (and GameCube) games and achievements: fetched from RetroAchievements in the
+/* The player's Wii and GameCube games and achievements: fetched from RetroAchievements in the
  * background and kept in /rawifi/cache on the SD card or USB drive, so the next start
  * shows them at once. The screens call these with the data locked. */
 #ifndef RA_DATA_H
@@ -13,9 +13,6 @@ typedef struct {
 	uint8_t got, hard;
 	const char *title, *desc;              /* in the game's text */
 } ach;
-#ifndef GAMECUBE_TAB
-#define GAMECUBE_TAB 0                          /* GameCube isn't ready yet: no tab for it */
-#endif
 enum { WII = 19, GAMECUBE = 16 };              /* RA's numbers for the consoles */
 typedef struct {
 	uint32_t id;

@@ -112,6 +112,10 @@ typedef struct rc_client_achievement_info_t {
   uint8_t dm_settled;
   uint8_t scan_run;    /* see rc_de_scan_hold */
 #endif
+#ifdef RC_FOLLOW_CHANGES
+  uint8_t followed;    /* mark == g_rc_mark exactly when something it reads changed this frame */
+  uint32_t mark, settle; /* settle: ... and something it reads the previous value of, so the next frame counts too */
+#endif
 } rc_client_achievement_info_t;
 
 struct rc_client_achievement_list_info_t;
@@ -199,6 +203,11 @@ typedef struct rc_client_leaderboard_info_t {
    * A time-measuring VALUE (hits) therefore blocks skips only while STARTED —
    * the wii9 finding: 33/48 lb were unskippable in ACTIVE purely because of
    * their (reset-at-start, not-yet-running) timer values. */
+#ifdef RC_FOLLOW_CHANGES
+  uint8_t followed;         /* mark_trig / mark_value == g_rc_mark: something the triggers / the value read changed */
+  uint8_t followed_value;
+  uint32_t mark_trig, mark_value, settle;
+#endif
   rc_memref_value_t** dep_memrefs;
   uint16_t dep_count;       /* triggers + value deps */
   uint16_t dep_trig_count;  /* triggers-only prefix */

@@ -30,13 +30,8 @@ static int list_w(void) { return g_w > 700 ? 290 : 214; }
 static int panel_x(void) { return side() + list_w() + 18; }
 static int panel_w(void) { return g_w - side() - panel_x(); }
 
-#if GAMECUBE_TAB
 enum { T_WII, T_GC, T_TOOLS, TABS };
 static const char *const tab_name[TABS] = { "Wii", "GameCube", "Tools" };
-#else
-enum { T_WII, T_TOOLS, TABS, T_GC = -1 };
-static const char *const tab_name[TABS] = { "Wii", "Tools" };
-#endif
 static int g_tab, g_open;          /* g_open: in the achievements / a tool's text */
 static struct { uint32_t game; int i, top; } at[TABS];   /* each console's picked game and list position */
 static game *gs;                   /* the games in this tab */
@@ -325,7 +320,7 @@ static void draw_games(void)
 
 /* ---- Tools ---- */
 static const struct { const char *name, *what; } tool[TOOLS] = {
-	{ "Hash new games", "Finds the Wii games on your SD card and USB drive that aren't in the table yet, so RetroAchievements can recognise them. Do this after adding games." },
+	{ "Hash new games", "Finds the Wii games on your SD card and USB drive that aren't in the table yet, so RetroAchievements can recognise them. Do this after adding games. GameCube games don't need it." },
 	{ "Hash the disc", "Adds the game disc in the drive to the table. You only need to do this once for each disc." },
 	{ "Rehash everything", "Works out every game's hash again. Use this if you replaced a game file. It can take several minutes for each game." },
 	{ "Check my games", "Asks RetroAchievements which of the games in the table have achievements." },

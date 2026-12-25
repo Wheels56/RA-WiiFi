@@ -2,15 +2,15 @@
 <app version="1">
   <name>RA-WiiFi</name>
   <coder>RA-WiiFi</coder>
-  <version>1.2.3</version>
+  <version>1.3.0</version>
   <short_description>RetroAchievements on your Wii</short_description>
-  <long_description>Earn RetroAchievements in your Wii games over Wi-Fi.
+  <long_description>Earn RetroAchievements in your Wii and GameCube games over Wi-Fi.
 
-Wii: see the games you've played, your progress and every achievement in them.
+Wii and GameCube: see the games you've played, your progress and every achievement in them.
 
 Tools: sign in, get your Wii games ready (SD card, USB drive or disc), check which ones have achievements, and set up the RA-WiiFi cIOS that watches for unlocks while you play.
 
-First time: open Tools, set up the cIOS and install it, then sign in and choose "Hash new games". After that, start your games from USB Loader GX as usual.
+First time: open Tools, set up the cIOS and install it, then sign in and choose "Hash new games". After that, start your games from USB Loader GX as usual. GameCube games start with RA-WiiFi's Nintendont.
 
 Unofficial: not made or endorsed by RetroAchievements or Nintendo.</long_description>
   <ahb_access/>

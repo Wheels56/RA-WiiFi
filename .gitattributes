@@ -1,3 +1,4 @@
 * text=auto
 *.app binary
 *.dll binary
+gamecube/nintendont-wifi.patch -text

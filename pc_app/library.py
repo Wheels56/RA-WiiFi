@@ -1,4 +1,4 @@
-"""The player's Wii games and achievements, for the app's first tab: fetched from RetroAchievements
+"""The player's Wii and GameCube games and achievements, for the app's first two tabs: fetched from RetroAchievements
 in the background and kept in %APPDATA%/RA-WiiFi/cache, so the next start shows them at once.
 The same requests and rules as the Homebrew app (wii_hasher/source/ra_data.c)."""
 from __future__ import annotations
@@ -13,7 +13,6 @@ from pathlib import Path
 SITE = "https://retroachievements.org/dorequest.php"
 MEDIA = "https://media.retroachievements.org"
 WII, GAMECUBE = 19, 16         # RetroAchievements' numbers for the consoles
-CONSOLES = (WII,)              # the ones with a tab (GameCube isn't ready yet)
 WARNING_ID = 101000000        # RA's "Unknown Emulator" notices, not achievements
 WEEK = 7 * 86400
 LOADING, OK, ERROR, SIGNED_OUT = range(4)
@@ -177,7 +176,7 @@ class Library:
     def _fetch_library(self) -> None:
         user = self.user
         found, system = {}, {}
-        for c in CONSOLES:
+        for c in (WII, GAMECUBE):
             r = self._ask(r="allprogress", c=c, **self._me()).get("Response") or {}
             for k, v in r.items() if isinstance(r, dict) else ():
                 if v.get("Unlocked") or v.get("UnlockedHardcore"):

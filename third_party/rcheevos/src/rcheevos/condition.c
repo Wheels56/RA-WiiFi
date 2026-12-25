@@ -774,6 +774,15 @@ int rc_test_condition(rc_condition_t* self, rc_eval_state_t* eval_state RC_HOTP)
   }
 #endif
 
+#ifdef RC_FOLLOW_CHANGES
+  /* two whole numbers, whichever way they are read: no typed values */
+  if (self->oper <= RC_OPERATOR_NE) {
+    uint32_t v1, v2;
+    if (rc_plain_operand(&self->operand1, &v1) && rc_plain_operand(&self->operand2, &v2))
+      return rc_test_condition_compare(v1, v2, self->oper);
+  }
+#endif
+
   /* use an optimized comparator whenever possible */
   switch (self->optimized_comparator) {
     case RC_PROCESSING_COMPARE_MEMREF_TO_CONST:

@@ -378,7 +378,7 @@ static void fetch_library(void)
 	score s = { -1, 0 };
 	int i, k, bad = 0;
 	memset(&l, 0, sizeof l);
-	for (i = 0; !bad && i < 1 + GAMECUBE_TAB; i++) {
+	for (i = 0; !bad && i < 2; i++) {
 		memset(&j, 0, sizeof j);
 		j.val = lib_val; j.end = no_end; j.ctx = &l;
 		l.sys = i ? GAMECUBE : WII;
