@@ -31,7 +31,7 @@ TOOLS = [
     ("Wii connection", "What's happening between the Wii and this PC."),
     ("Test trophy", "Shows the trophy and plays the chime in the game that's running now, so you can see and hear them "
                     "without earning anything. Nothing is unlocked, and RetroAchievements isn't told."),
-    ("Hash a game file", "Works out the RetroAchievements hash of a Wii game file (.iso or .wbfs) on this PC and saves "
+    ("Hash a game file", "Works out the RetroAchievements hash of a Wii or GameCube game file (.iso or .wbfs) on this PC and saves "
                          "it. You don't need this if you've hashed your games in the RA-WiiFi app on the Wii: the Wii sends its own."),
     ("Enter a hash", "Saves a hash for a game by hand: the 6-character game ID and the 32-character hash. Only used "
                      "when the Wii doesn't have its own."),
@@ -39,8 +39,8 @@ TOOLS = [
     ("Open the log folder", "Shows the folder with RA-WiiFi's logs, for when you report a problem."),
 ]
 T_WII, T_TEST, T_HASH, T_ENTER, T_SIGN, T_LOGS = range(6)
-TABS = [t for t in (("Wii", library.WII), ("GameCube", library.GAMECUBE), ("Tools", 0)) if not t[1] or t[1] in library.CONSOLES]
-TOOLS_TAB = len(TABS) - 1
+TABS = [("Wii", library.WII), ("GameCube", library.GAMECUBE), ("Tools", 0)]
+TOOLS_TAB = 2
 START = {library.WII: "Start a game on the Wii with the RA-WiiFi cIOS. It shows up here as soon as the Wii connects.",
          library.GAMECUBE: "Start a GameCube game on the Wii with RA-WiiFi's Nintendont. It shows up here as soon as the "
                            "Wii connects."}
@@ -697,8 +697,8 @@ class Gui:
             d.mkdir(parents=True, exist_ok=True)
             os.startfile(d)
         elif self.tool == T_HASH and self.root:
-            path = filedialog.askopenfilename(parent=self.root, title="Choose a Wii game",
-                                              filetypes=[("Wii games", "*.iso *.wbfs"), ("All files", "*.*")])
+            path = filedialog.askopenfilename(parent=self.root, title="Choose a Wii or GameCube game",
+                                              filetypes=[("Wii and GameCube games", "*.iso *.wbfs"), ("All files", "*.*")])
             if path:
                 self.hash_file(path)
 
@@ -763,7 +763,7 @@ class Gui:
         elif what == "playing":
             self.playing, self.live = e, True
             self.status = e["title"] or e["game"]
-            system = library.GAMECUBE if e.get("gamecube") and library.GAMECUBE in library.CONSOLES else library.WII
+            system = library.GAMECUBE if e.get("gamecube") else library.WII
             self.lib.playing(e["id"], e["title"], e["total"], e["got"], system)
             if self.tab != TOOLS_TAB and not self.open:       # show it, unless something else is being read
                 self.tab = next(i for i, t in enumerate(TABS) if t[1] == system)
@@ -787,7 +787,7 @@ class Gui:
         elif what == "failed":
             self.busy, self.result = "", e["text"]
         elif what == "signed_in":
-            self.busy, self.result = "", f"Signed in as {e['user']}. Your games are under Wii."
+            self.busy, self.result = "", f"Signed in as {e['user']}. Your games are under Wii and GameCube."
             self.settings.update(username=e["user"], token=e["token"])
             wiira.save_settings(self.settings)
             self.lib.sign_in(e["user"], e["token"])

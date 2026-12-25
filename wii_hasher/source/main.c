@@ -15,7 +15,7 @@
  * when USB Loader GX is installed there. RA-WiiFi's own older files are replaced;
  * a .gct that holds other codes is left alone.
  *
- * The Wii tab shows the games you've played and your achievements in them
+ * The Wii and GameCube tabs show the games you've played and your achievements in them
  * (ra_data.c fetches them, ui.c draws them); the rest is under Tools. */
 #include <gccore.h>
 #include <wiiuse/wpad.h>

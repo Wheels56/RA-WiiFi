@@ -13,7 +13,7 @@
 #include "wo_inflate.h"
 #include "ca_list.h"
 
-#define AGENT "RA-WiiFi-Hasher/1.2.3"
+#define AGENT "RA-WiiFi-Hasher/1.3.0"
 
 /* wait until there's something to read (or, connecting, to write); no answer for 15 s = give up */
 #define PATIENCE 15000

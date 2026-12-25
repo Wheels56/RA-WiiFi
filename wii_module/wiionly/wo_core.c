@@ -49,6 +49,10 @@
 #define RA_WIIFI_VERSION "1.2.3"
 #endif
 
+#ifndef WO_PLATFORM
+#define WO_PLATFORM "Wii"     /* (the GameCube engine has its own) */
+#endif
+
 #ifndef WO_RP_MAX
 #define WO_RP_MAX 16384
 #endif
@@ -332,6 +336,15 @@ static void RC_CCONV prefetch_id_done(const rc_api_server_response_t *resp, void
 		g_phase = 6;
 		return;
 	}
+#ifdef WO_UNKNOWN_ENDS                       /* (GameCube: no list of known games was made beforehand) */
+	if (r.response.succeeded && !r.game_id && r.response.error_message == 0) {
+		g_st.step = "RA doesn't know this disc";
+		copy_str(g_st.last_error, sizeof g_st.last_error, g_st.step);
+		rc_api_destroy_resolve_hash_response(&r);
+		g_phase = 6;
+		return;
+	}
+#endif
 	if (r.response.succeeded && r.game_id) {
 		rc_api_start_session_request_t p;
 		rc_api_request_t req;
@@ -440,7 +453,7 @@ void wo_core_init(rc_client_read_memory_func_t read_memory, char *resp_buf, size
 	 * trap instruction, and the first call (as a game finishes loading) halted
 	 * IOS. Our own clock, with its 32-bit wraps counted, avoids that code. */
 	rc_client_set_get_time_millisecs_function(g_client, get_time_ms);
-	copy_str(g_ua, sizeof g_ua, "RA-WiiFi/" RA_WIIFI_VERSION " (Wii) ");
+	copy_str(g_ua, sizeof g_ua, "RA-WiiFi/" RA_WIIFI_VERSION " (" WO_PLATFORM ") ");
 	n = strlen(g_ua);
 	rc_client_get_user_agent_clause(g_client, g_ua + n, sizeof g_ua - n);
 }

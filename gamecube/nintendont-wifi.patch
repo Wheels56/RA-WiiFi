@@ -1,0 +1,4307 @@
+diff --git a/common/include/CommonConfig.h b/common/include/CommonConfig.h
+index 39f29ca..c9bc2ef 100644
+--- a/common/include/CommonConfig.h
++++ b/common/include/CommonConfig.h
+@@ -52,7 +52,9 @@ enum ninconfigbitpos
+ 	NIN_CFG_BIT_CC_RUMBLE	= (17),
+ 	NIN_CFG_BIT_SKIP_IPL	= (18),
+ 	NIN_CFG_BIT_BBA_EMU		= (19),
+-	NIN_CFG_BIT_RA			= (20),	// RetroAchievements via ESP32 adapter (Slot B)
++	// RA-WiiFi: RetroAchievements over Wi-Fi, on unless this is set (so launchers that don't
++	// know the setting get it too). Not bit 20: newer Nintendonts use that for hybrid EXI.
++	NIN_CFG_BIT_RA_OFF		= (21),
+ 
+ 	// Internal kernel settings.
+ 	NIN_CFG_BIT_MC_SLOTB	= (31),	// Slot B image is loaded
+@@ -82,7 +84,7 @@ enum ninconfig
+ 	NIN_CFG_CC_RUMBLE	= (1<<NIN_CFG_BIT_CC_RUMBLE),
+ 	NIN_CFG_SKIP_IPL	= (1<<NIN_CFG_BIT_SKIP_IPL),
+ 	NIN_CFG_BBA_EMU		= (1<<NIN_CFG_BIT_BBA_EMU),
+-	NIN_CFG_RA			= (1<<NIN_CFG_BIT_RA),
++	NIN_CFG_RA_OFF		= (1<<NIN_CFG_BIT_RA_OFF),
+ 
+ 	NIN_CFG_MC_SLOTB	= (1<<NIN_CFG_BIT_MC_SLOTB),
+ };
+diff --git a/kernel/ISO.c b/kernel/ISO.c
+index f5c60fc..1251e71 100644
+--- a/kernel/ISO.c
++++ b/kernel/ISO.c
+@@ -412,7 +412,8 @@ void ISOSetupCache()
+ 			MemCardSize = GCNCard_GetTotalSize();
+ 		}
+ 		DCCache += MemCardSize; //memcard is before cache
+-		DCacheLimit -= MemCardSize;
++		/* (a card of 4 MB or more would make this wrap around: the cache would never end) */
++		DCacheLimit = MemCardSize + 0x100000 <= CACHE_SIZE ? CACHE_SIZE - MemCardSize : 0x100000;
+ 	}
+ 	memset32(DC, 0, sizeof(DataCache)* CACHE_MAX);
+ 
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 2c68527..76070ed 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -26,7 +26,7 @@ CFLAGS	:= -mbig-endian -O3 -std=gnu89 -g -I. -Wall \
+ 	   -mcpu=arm926ej-s -msoft-float -mfloat-abi=soft \
+ 	   -fdata-sections -ffunction-sections -fno-builtin-toupper -fno-builtin-memcpy \
+ 	   -fno-builtin-memset -fno-builtin-memcmp -fno-builtin-malloc -fno-builtin-free
+-CPPFLAGS := -I. -I../fatfs -I../codehandler
++CPPFLAGS := -I. -I../fatfs -I../codehandler $(RA_FLAGS)
+ 
+ ASFLAGS	:= -mbig-endian -mcpu=arm926ej-s
+ LDFLAGS	:= -nostartfiles -nodefaultlibs -mbig-endian -Wl,--gc-sections,-T,kernel.ld,-Map,kernel.map -n
+@@ -36,7 +36,7 @@ OBJECTS	:= start.o common.o alloc.o GCAM.o JVSIO.o JVSIOMessage.o FST.o DI.o Rea
+ 	   Patch.o PatchTimers.o TRI.o PatchWidescreen.o ISO.o Stream.o adp.o \
+ 	   EXI.o SRAM.o GCNCard.o SI.o HID.o diskio.o Config.o utils_asm.o ES.o NAND.o \
+ 	   main.o syscalls.o ReadSpeed.o vsprintf.o string.o prs.o \
+-	   SDI.o usb.o usbstorage.o wdvd.o sock.o ra_module.o md5.o ra_usb_probe.o ra_usb_link.o
++	   SDI.o usb.o usbstorage.o wdvd.o sock.o ra_module.o md5.o ra_usb_probe.o ra_usb_link.o ra_net_link.o ra_exit.o
+ LIBS	:= ../fatfs/libfatfs-arm.a be/libc.a be/libgcc.a
+ ZIPFILE	:= ../loader/data/kernel.zip
+ 
+diff --git a/kernel/SDI.c b/kernel/SDI.c
+index fa89619..2b0aeab 100644
+--- a/kernel/SDI.c
++++ b/kernel/SDI.c
+@@ -263,7 +263,8 @@ s32 SDHCInit()
+ {
+ 	s32 ret;
+ 	s32 tries;
+-	status = (u32*)malloc(sizeof(u32));
++	if(status == NULL) //(RA-WiiFi: also opened again on exit)
++		status = (u32*)malloc(sizeof(u32));
+ 	struct _sdioresponse resp;
+ 
+ 	dbgprintf("SDHCInit()\r\n");
+@@ -273,7 +274,8 @@ s32 SDHCInit()
+ 	__sd0_sdhc = 0;
+ 	__sdio_initialized = 0;
+ 
+-	rw_buffer = (u8*)malloc( 128 * PAGE_SIZE512 ); //64KB
++	if(rw_buffer == NULL)
++		rw_buffer = (u8*)malloc( 128 * PAGE_SIZE512 ); //64KB
+ 
+ 	dbgprintf("SD:Heap:%X\r\n", rw_buffer );
+ 
+diff --git a/kernel/kernel.ld b/kernel/kernel.ld
+index 45a9b30..2aa0a06 100644
+--- a/kernel/kernel.ld
++++ b/kernel/kernel.ld
+@@ -24,6 +24,21 @@ __blk_stack_addr = __intr_stack_addr + __blk_stack_size;
+ __ra_stack_size = 0x1000;
+ __ra_stack_addr = __blk_stack_addr + __ra_stack_size;
+ 
++__ra_net_stack_size = 0x1000;
++__ra_net_stack_addr = __ra_stack_addr + __ra_net_stack_size;
++
++__ra_dog_stack_size = 0x400;
++__ra_dog_stack_addr = __ra_net_stack_addr + __ra_dog_stack_size;
++
++__ra_help_stack_size = 0x2000;
++__ra_help_stack_addr = __ra_dog_stack_addr + __ra_help_stack_size;
++
++__ra_check_stack_size = 0x3C00;
++__ra_check_stack_addr = __ra_help_stack_addr + __ra_check_stack_size;
++
++__ra_https_stack_size = 0x3C00;
++__ra_https_stack_addr = __ra_check_stack_addr + __ra_https_stack_size;
++
+ MEMORY {
+ 
+ 	code		: ORIGIN = 0x12F00000,	LENGTH = 0x60000
+diff --git a/kernel/main.c b/kernel/main.c
+index 2b04c8e..45d48bf 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -267,7 +267,7 @@ int _main( int argc, char *argv[] )
+ 	 * Gated by the loader's "RetroAchievements" setting: Off = the adapter
+ 	 * is never touched and boot is unaffected; On = the adapter is REQUIRED
+ 	 * and any failure aborts the boot with a specific loader message. */
+-	if (ConfigGetConfig(NIN_CFG_RA))
++	if (!ConfigGetConfig(NIN_CFG_RA_OFF))
+ 		RA_PreBootHandshake();
+ 
+ 	/* USB transport SPIKE (PLAN-USB-SPIKE.md): idle measurement pass while the
+@@ -351,7 +351,7 @@ int _main( int argc, char *argv[] )
+ 	/* RetroAchievements memory server — spawns the background thread that
+ 	 * drives the real EXI bus to the ESP32 in Slot B (watchlist + snapshots).
+ 	 * Gated by the same loader setting as the pre-boot handshake above. */
+-	if (ConfigGetConfig(NIN_CFG_RA))
++	if (!ConfigGetConfig(NIN_CFG_RA_OFF) && RA_Ready())
+ 		RA_Init();
+ 
+ 	/* USB transport SPIKE: in-game measurement thread (skipped when RA is On). */
+@@ -419,7 +419,7 @@ int _main( int argc, char *argv[] )
+ 		}
+ 		else /* No device I/O so make sure this stays updated */
+ 			GetCurrentTime();
+-		udelay(20); //wait for other threads
++		RA_Rest(DI_IRQ == true || EXI_IRQ == true); //wait for other threads
+ 
+ 		if( WaitForRealDisc == 1 )
+ 		{
+@@ -560,6 +560,7 @@ int _main( int argc, char *argv[] )
+ 		#endif
+ 		cc_ahbMemFlush(1);
+ 	}
++	RA_Stop(); //our threads and the network, before anything they use goes away
+ 	HIDClose();
+ 	IOS_Close(DI_Handle); //close game
+ 	thread_cancel(DI_Thread, 0);
+@@ -596,6 +597,7 @@ int _main( int argc, char *argv[] )
+ 		write32(0xd8006a0, ori_widesetting);
+ 		mask32(0xd8006a8, 0, 2);
+ 	}
++	RA_Stopped();
+ WaitForExit:
+ 	/* Allow all IOS IRQs again */
+ 	write32(HW_IPC_ARMCTRL, 0x36);
+diff --git a/kernel/ra_alone.h b/kernel/ra_alone.h
+new file mode 100644
+index 0000000..10d95cf
+--- /dev/null
++++ b/kernel/ra_alone.h
+@@ -0,0 +1,528 @@
++/*
++ * ra_alone.h - RA-WiiFi without a PC: included by ra_module.c when RA_ALONE is 1.
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The engine (ra_engine.h: rcheevos + HTTPS) is a separate program at RA_ENG_BASE. Two
++ * threads run it, both below the kernel's main loop, so the game always comes first:
++ *   check   takes the recorded frames and checks them; owns rcheevos and the watchlist
++ *   network performs the requests to the site; owns the sockets
++ * Frames wait in the ring when the console is busy; none is lost until it is full.
++ */
++#include "ra_engine.h"
++#include "ff_utf8.h"
++typedef u32 raf_u32;
++typedef u16 raf_u16;
++typedef u8  raf_u8;
++#define RAF_BYTE(a) ra_read_mem1(a)
++#include "ra_follow.h"
++
++#define AL_CHECK_PRIO  0x30
++#define AL_NET_PRIO    0x20
++#define AL_LOAD_MS     120000u       /* before the game starts anyway, and loading goes on */
++#define AL_LAST_MS     8000u         /* closing the game: for unlocks still on their way */
++#define AL_CA_MAX      0x8000u
++#define AL_FOLLOW      ((raf_area *)(RA_REC_VALS_PHYS + 2u * RA_REC_VALS_SIZE))   /* (the frame ring of the PC version) */
++#define AL_REPORT      "/ra_gc_report.txt"   /* only written if it's there already: make an empty one to get a report */
++
++extern char __ra_check_stack_addr, __ra_check_stack_size, __ra_https_stack_addr, __ra_https_stack_size;
++extern u32 TRIGame;
++static char ra_md5[33];
++
++static const ra_eng *al_e;           /* NULL: no engine */
++static ra_eng_host al_h;
++static char al_user[64], al_token[64];
++static char al_text[0x1000] ALIGNED(32);
++static volatile u32 al_state;        /* RA_ENG_LOADING... */
++static volatile bool al_want, al_go; /* the recorder is there / there is a watchlist */
++static volatile bool al_end, al_check_parked, al_net_parked;
++static bool al_running;
++static u32 al_behind, al_lists, al_loop_max;
++
++static u32 al_ticks(void) { return read32(HW_TIMER); }
++static void al_unlocked(u32 id, u32 points) { (void)id; (void)points; ra_ach_fired = 1; }
++
++/* A small file on the console's own storage; its length, or < 0. */
++static s32 al_nand(const char *path, void *buf, u32 cap)
++{
++	static char name[32] ALIGNED(32);
++	u32 n = 0;
++	s32 fd, r;
++	while (path[n] && n < sizeof(name) - 1) { name[n] = path[n]; n++; }
++	name[n] = 0;
++	fd = IOS_Open(name, 1);
++	if (fd < 0)
++		return fd;
++	sync_after_write_align32(buf, cap);
++	sync_before_read_align32(buf, cap);
++	r = IOS_Read(fd, buf, cap);
++	IOS_Close(fd);
++	return r;
++}
++
++/* "user\ntoken\ndays\n", written by the RA-WiiFi app when signing in */
++static bool al_account(void)
++{
++	s32 n = al_nand("/shared2/rawifi.usr", al_text, 256), i = 0;
++	u32 o, days = 0;
++	if (n <= 0)
++		return false;
++	al_text[n < 256 ? n : 255] = 0;
++	for (o = 0; i < n && al_text[i] != '\n'; i++) if (o < sizeof(al_user) - 1) al_user[o++] = al_text[i];
++	for (o = 0, i++; i < n && al_text[i] != '\n'; i++) if (o < sizeof(al_token) - 1) al_token[o++] = al_text[i];
++	for (i++; i < n && al_text[i] >= '0' && al_text[i] <= '9'; i++) days = days * 10u + (u32)(al_text[i] - '0');
++	memset(al_text, 0, 256);
++	al_h.days = days;
++	return al_user[0] && al_token[0];
++}
++
++static u32 al_crc(const u8 *p, u32 n)      /* CRC-32; bytes 12-15 (the sum itself) count as 0 */
++{
++	u32 c = 0xFFFFFFFFu, i, k;
++	for (i = 0; i < n; i++) {
++		c ^= (i & ~3u) == 12u ? 0 : p[i];
++		for (k = 0; k < 8; k++)
++			c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
++	}
++	return ~c;
++}
++
++/* The loader put it there; anything unexpected = there is none. */
++static bool al_engine(void)
++{
++	const ra_eng *e = (const ra_eng *)RA_ENG_BASE;
++	sync_before_read((void *)RA_ENG_BASE, RA_ENG_CODE);
++	if (e->magic != RA_ENG_MAGIC || e->abi != RA_ENG_ABI || e->file_size < sizeof(*e) || e->file_size > RA_ENG_CODE
++	    || e->bss_start < RA_ENG_BASE || e->bss_start > e->bss_end || e->bss_end > RA_ENG_RING
++	    || al_crc((const u8 *)e, e->file_size) != e->crc)
++		return false;
++	memset((void *)e->bss_start, 0, e->bss_end - e->bss_start);
++	al_e = e;
++	return true;
++}
++
++/* ---- recording a frame (the recorder's thread, which nothing here can interrupt) ----
++ * The engine's list may change at any time. It is taken over between two frames, so that
++ * none is skipped; a frame says which list, and how much of it, its values belong to. */
++typedef char al_follow_fits[RA_REC_VALS_PHYS + 2u * RA_REC_VALS_SIZE + sizeof(raf_area) <= RA_SNAP_TX_PHYS ? 1 : -1];
++static u32 al_seq, al_from, al_lines, al_added, al_added_max, al_cut, al_by_agent, al_by_us;
++static u32 al_skip_seq, al_skip_gen, al_skip_torn;
++static bool al_anew = true, al_followed;       /* the table must be made anew / there is a plan */
++static u32 al_anew_n;
++static struct { u32 gen, seq; } al_pub[2];     /* what the agent was given last, and before that */
++
++static void al_pull(void)
++{
++	unsigned int n, seq;
++	const unsigned int *l = al_e->list(&n, &seq);
++	u32 i, from = ra_watch_count;
++	if (seq != al_seq || al_anew) {
++		from = 0;
++		al_anew = true;
++		ra_ppc_mark_full();
++	} else if (n <= from) {
++		return;
++	} else {
++		ra_ppc_mark_from(from);
++	}
++	if (n > RA_MAX_WATCH) n = RA_MAX_WATCH;
++	for (i = from; i < n; i++)
++		ra_watchlist[i] = l[i];
++	ra_watch_count = (u16)n;
++	al_from = from;
++	al_seq = seq;
++	al_lists++;
++}
++
++/* The table of what is on the list. Called by ra_ppc_after, with the agent kept out. */
++static void al_table(void)
++{
++	raf_area *p = AL_FOLLOW;
++	rappc_ctl_t *c = (rappc_ctl_t *)ra_ppc_ctl;
++	bool all = al_anew;
++	static u32 tables;
++	u32 i, s, last = ~0u;
++	if (all || al_from < ra_watch_count)
++		tables++;
++	if (all) {
++		memset(p->line, 0, sizeof(p->line));
++		al_lines = 0;
++		al_from = 0;
++		al_anew_n++;
++	}
++	for (i = al_from; i < ra_watch_count; i++) {
++		s = raf_enter(p, ra_watchlist[i], &al_lines);
++		if (all || !s || s == last)
++			continue;
++		if (last != ~0u)
++			sync_after_write((void *)((u32)p->line[last - 1u] & ~31u), 32);
++		last = s;
++	}
++	if (all)
++		sync_after_write(p->line, sizeof(p->line));
++	else if (last != ~0u)
++		sync_after_write((void *)((u32)p->line[last - 1u] & ~31u), 32);
++	al_anew = false;
++	al_from = ra_watch_count;
++	if (ra_ppc_ready) {
++		c->follow_plan = 1;
++		c->follow_list = tables;
++		c->follow_anew = al_anew_n;
++		c->follow = al_followed ? (u32)p | 0x80000000u : 0;
++	}
++}
++
++static void al_publish(u32 commit)
++{
++	u32 gen = ra_ppc_flat_gen;
++	al_pull();
++	ra_ppc_after(commit);
++	if (ra_ppc_flat_gen != gen) {
++		al_pub[1] = al_pub[0];
++		al_pub[0].gen = ra_ppc_flat_gen;
++		al_pub[0].seq = al_seq;
++	}
++}
++
++/* The agent's newest frame: 1 = there it is, 0 = the agent isn't in use, -1 = nothing usable. */
++static int al_agent(const rappc_slot_hdr_t **slot, u32 *seq)
++{
++	rappc_pst_t *p = (rappc_pst_t *)ra_ppc_pst;
++	const rappc_head_t *hd = (const rappc_head_t *)RAPPC_BASE_PHYS;
++	const rappc_slot_hdr_t *h;
++	u32 n, step;
++
++	ra_ppc_cur = RAPPC_NO_SLOT;
++	if (!ra_ppc_on())
++		return 0;
++	sync_before_read((void *)RAPPC_BASE_PHYS, 32);
++	if (hd->magic != RAPPC_MAGIC || hd->entry != ra_ppc_entry_ea) {
++		ra_ppc_drop_stub();
++		return 0;
++	}
++	sync_before_read(p, sizeof(rappc_pst_t));
++	if (p->latest >= RAPPC_NSLOT) { al_skip_seq++; return -1; }
++	step = p->seq - ra_rt_last;
++	if (step > 3u) { al_skip_seq++; return -1; }
++	h = (const rappc_slot_hdr_t *)ra_ppc_slot[p->latest];
++	sync_before_read((void *)h, 32);
++	if (h->seq != p->seq || h->done != (p->seq ? p->seq : 1u)) { al_skip_torn++; return -1; }
++	/* (it may have sampled a newer frame than the one we woke on: number it by what it holds) */
++	ra_game_frame += step;
++	ra_rt_last = p->seq;
++	for (n = 0; n < 2 && al_pub[n].gen != h->flat_gen; n++) ;
++	if (n == 2 || h->flat_count > RA_MAX_WATCH) { al_skip_gen++; return -1; }
++	*seq = al_pub[n].seq;
++	*slot = h;
++	ra_ppc_cur = p->latest;
++	ra_ppc_cur_seq = h->seq;
++	return 1;
++}
++
++/* 0 = recorded, -1 = skipped (timers are kept right by the frame numbers). */
++static int __attribute__((noinline)) al_record_frame(void)
++{
++	static u32 ok[RAF_NODES / 32u];
++	static const raf_state st = { ra_chain_values, ra_chain_values_prev, ra_chain_prior, ok };   /* (unused here) */
++	static u32 last_frame, walked;
++	const rappc_slot_hdr_t *h = NULL;
++	u32 seq = al_seq, count = ra_watch_count, nb, i, n = 0, len, ex = 0;
++	u8 *r, *p, *vals = ra_rec_cur;
++	int agent;
++
++	if (ra_game_frame == last_frame && ra_frame_counter)
++		return -1;
++	last_frame = ra_game_frame;
++	ra_wb_publish();
++	ra_fresh_epoch = (ra_fresh_epoch >= RA_FRESH_EP_MASK) ? 1u : ra_fresh_epoch + 1u;
++	if (ra_fresh_epoch == 1u)
++		memset(ra_fresh_tab, 0, sizeof(ra_fresh_tab));
++
++	agent = al_agent(&h, &seq);
++	if (agent > 0) {
++		count = h->flat_count;
++		sync_before_read((u8 *)h + RAPPC_SL_VALS, count);
++		memcpy(vals, (const u8 *)h + RAPPC_SL_VALS, count);
++	} else if (!agent) {
++		for (i = 0; i < count; i++)
++			vals[i] = ra_read_mem1(ra_watchlist[i]);
++	}
++	nb = (count + 7u) / 8u;
++	r = agent < 0 ? NULL : ra_ring_room(2u + 11u + RAF_EX + nb + count);
++	if (!r) {
++		if (agent >= 0) ra_st_drop++;
++		else if (++ra_ppc_bad_run >= RA_PPC_FAIL_SKIPS) ra_ppc_failed = 1;
++		al_publish(RAPPC_NO_SLOT);
++		return -1;
++	}
++	p = r + 2;
++	p[0] = 0;
++	p[1] = (u8)(ra_game_frame >> 24); p[2] = (u8)(ra_game_frame >> 16);
++	p[3] = (u8)(ra_game_frame >> 8);  p[4] = (u8)ra_game_frame;
++	if (agent > 0) {
++		if (al_followed) {
++			u32 *e = (u32 *)AL_FOLLOW->ex[ra_ppc_cur];
++			sync_before_read(e, 32);
++			ex = e[0];
++			if ((ex & (RAF_CUT - 1u)) > RAF_EX - 4u) ex = 0;    /* (never) */
++			if (ex) {
++				sync_before_read(e, 4u + (ex & (RAF_CUT - 1u)));
++				memcpy(p + 7, e + 1, ex & (RAF_CUT - 1u));
++			}
++		}
++		if (!ra_ppc_still()) {                    /* used again while we read it */
++			al_skip_torn++;
++			al_publish(RAPPC_NO_SLOT);
++			return -1;
++		}
++		ra_ppc_bad_run = 0;
++		al_by_agent++;
++	} else {
++		if (al_followed)
++			ex = raf_walk(AL_FOLLOW, &st, p + 7, walked != al_anew_n);
++		walked = al_anew_n;
++		al_by_us++;
++	}
++	ra_ppc_was_on = agent > 0;
++	++ra_frame_counter;
++	len = 5;
++	if (ex) {
++		p[0] = RA_REC_ADDED;
++		p[5] = (u8)(ex >> 8); p[6] = (u8)ex;
++		if (ex & RAF_CUT) al_cut++;
++		ex &= RAF_CUT - 1u;
++		if (ex > al_added_max) al_added_max = ex;
++		al_added++;
++		len = 7u + ex;
++	}
++	if (ra_need_full || count != ra_rec_count || (u16)seq != ra_rec_wl_seq) {
++		u8 *q = p + len;
++		p[0] |= RA_REC_FULL;
++		q[0] = (u8)(seq >> 8);   q[1] = (u8)seq;
++		q[2] = (u8)(count >> 8); q[3] = (u8)count;
++		memcpy(q + 4, vals, count);
++		len += 4u + count;
++	} else {
++		u8 *bm = p + len, *out = bm + nb;
++		memset(bm, 0, nb);
++		for (i = 0; i < count; i += 4) {      /* (both are aligned and have room past the end) */
++			u32 k;
++			if (*(u32 *)(vals + i) == *(u32 *)(ra_rec_prev + i))
++				continue;
++			for (k = i; k < i + 4u && k < count; k++)
++				if (vals[k] != ra_rec_prev[k]) {
++					bm[k >> 3] |= (u8)(1u << (k & 7u));
++					out[n++] = vals[k];
++				}
++		}
++		p[0] |= n ? RA_REC_DELTA : RA_REC_SAME;
++		if (n) len += nb + n;
++	}
++	r[0] = (u8)(len >> 8);
++	r[1] = (u8)len;
++	ra_rec_count = (u16)count;
++	ra_rec_wl_seq = (u16)seq;
++	ra_rec_cur = ra_rec_prev;
++	ra_rec_prev = vals;
++	ra_need_full = false;
++	ra_ring_head = (u32)(r - (u8 *)RA_RING_PHYS) + 2u + len;
++	al_publish(agent > 0 ? ra_ppc_cur : RAPPC_NO_SLOT);
++	return 0;
++}
++
++/* The oldest record, or NULL. *next = where the one after it starts. */
++static const u8 *al_record(u32 *len, u32 *next)
++{
++	const u8 *ring = (const u8 *)RA_RING_PHYS;
++	u32 pos = ra_ring_tail, head = ra_ring_head;
++	if (pos == head)
++		return NULL;
++	if (RA_RING_SIZE - pos < 2u || (ring[pos] == 0xFF && ring[pos + 1] == 0xFF)) {
++		pos = 0;
++		if (pos == head) {
++			ra_ring_tail = 0;
++			return NULL;
++		}
++	}
++	*len = ((u32)ring[pos] << 8) | ring[pos + 1];
++	*next = pos + 2u + *len;
++	return ring + pos + 2u;
++}
++
++static u32 al_yields;
++static volatile bool al_checking;
++static u32 al_main, al_main_n, al_paused;      /* the main loop: ticks at work, passes, ticks paused (all / 16) */
++static u32 al_rest_t, al_own, al_own_n, al_own_max, al_long;
++
++/* The main loop polls the game's drive, controllers and memory cards all the time and pauses
++ * only 20 us between two rounds, so it used most of the processor and a check took several
++ * times its own length. While a check or a request is under way it pauses 100 us, 200 us when
++ * frames pile up (as long as it does anyway with the network adapter's emulation). */
++void RA_Rest(bool in_use)
++{
++	static u32 left;
++	u32 t = read32(HW_TIMER), us = 20, n;
++	if (al_rest_t) {
++		left += t - al_rest_t;
++		al_main += left >> 4;
++		left &= 15u;
++		al_main_n++;
++	}
++	if (al_running && !al_go && !al_end && !in_use) {
++		if (al_state != RA_ENG_NOTHING) us = 100;      /* the achievements are still loading */
++	} else if (al_running && !al_end && !in_use) {
++		n = (ra_ring_head + RA_RING_SIZE - ra_ring_tail) % RA_RING_SIZE;
++		if (n > 1024u) us = 200;
++		else if (n || al_checking || al_e->busy()) us = 100;
++	}
++	if (us > 20) al_long++;
++	udelay(us);
++	al_rest_t = read32(HW_TIMER);
++	al_paused += (al_rest_t - t) >> 4;
++}
++
++
++static u32 AL_CheckThread(void *arg)
++{
++	u32 last = read32(HW_TIMER), now;
++	(void)arg;
++	for (;;) {
++		u32 len, next, used;
++		const u8 *r;
++		if (al_end)
++			break;
++		now = read32(HW_TIMER);
++		if (al_go && now - last > al_loop_max) al_loop_max = now - last;
++		last = now;
++		if (!al_go) {
++			al_state = al_e->idle();
++			if (al_state == RA_ENG_LOADED && al_want) {
++				al_e->start();
++				al_followed = al_e->follow(AL_FOLLOW) != 0;
++				sync_after_write(AL_FOLLOW, sizeof(raf_area) - sizeof(AL_FOLLOW->ex));
++				al_go = true;
++				last = read32(HW_TIMER);
++			} else {
++				mdelay(5);
++			}
++			continue;
++		}
++		r = al_record(&len, &next);
++		if (!r) {
++			al_state = al_e->idle();   /* (replies that came in) */
++			udelay(2000);
++			continue;
++		}
++		used = (ra_ring_head + RA_RING_SIZE - ra_ring_tail) % RA_RING_SIZE;
++		if (used > al_behind) al_behind = used;
++		{
++			u32 m = al_main, t = read32(HW_TIMER);
++			al_checking = true;
++			al_e->record(r, len);
++			al_checking = false;
++			t = read32(HW_TIMER) - t;
++			m = (al_main - m) << 4;
++			t = t > m ? t - m : 0;             /* without the main loop's share */
++			al_own += t >> 4; al_own_n++;
++			if (t > al_own_max) al_own_max = t;
++		}
++		ra_ring_tail = next;
++		/* This thread outranks the network one (which must never interrupt a check). A set
++		 * that keeps it busy would hold back the report of an unlock: while one is on its
++		 * way, the network gets at least as much time as the check took. */
++		if (al_e->busy()) {
++			u32 us = (read32(HW_TIMER) - now) / 1000u * 527u;
++			al_state = al_e->idle();   /* (replies that came in) */
++			udelay(us < 1000u ? 1000u : us > 50000u ? 50000u : us);
++			al_yields++;
++		}
++	}
++	al_check_parked = true;
++	for (;;)
++		mdelay(1000);
++	return 0;
++}
++
++static u32 AL_NetThread(void *arg)
++{
++	(void)arg;
++	while (!al_end)
++		if (!al_e->net_step())
++			mdelay(20);
++	RA_NetLink_Stop();
++	al_net_parked = true;
++	for (;;)
++		mdelay(1000);
++	return 0;
++}
++
++static bool al_start(const char *id6)
++{
++	s32 a, b;
++	al_h.ticks = al_ticks;
++	al_h.sleep_ms = mdelay;
++	al_h.resolve = RA_Net_Resolve;
++	al_h.connect = RA_Net_Connect;
++	al_h.recv = RA_Net_Recv;
++	al_h.send = RA_Net_Send;
++	al_h.close = RA_Net_Close;
++	al_h.unlocked = al_unlocked;
++	al_h.user = al_user;
++	al_h.token = al_token;
++	al_h.hash = ra_md5;
++	memcpy(al_h.game_id, id6, 6);
++	/* (the frame ring is still empty: room for the certificate list until the engine copied it) */
++	a = al_nand("/shared2/rawifi.ca", (void *)RA_ENG_RING, AL_CA_MAX);
++	al_h.ca = (const u8 *)RA_ENG_RING;
++	al_h.ca_len = a > 0 ? (u32)a : 0;
++	if (al_e->init(&al_h) != 0)
++		return false;
++	a = (s32)do_thread_create(AL_CheckThread, (u32 *)&__ra_check_stack_addr, (u32)&__ra_check_stack_size, AL_CHECK_PRIO);
++	if (a >= 0) {
++		thread_continue(a);
++		mdelay(10);                    /* (it starts through a shared word: one at a time) */
++	}
++	b = (s32)do_thread_create(AL_NetThread, (u32 *)&__ra_https_stack_addr, (u32)&__ra_https_stack_size, AL_NET_PRIO);
++	if (b >= 0) {
++		thread_continue(b);
++		mdelay(10);
++	}
++	al_check_parked = a < 0;
++	al_net_parked = b < 0;
++	al_running = a >= 0 || b >= 0;
++	return a >= 0 && b >= 0;
++}
++
++/* The game is being closed and frames are no longer recorded (kernel main thread). */
++static void al_finish(void)
++{
++	static FIL f ALIGNED(32);
++	UINT w;
++	u32 i, n;
++	if (al_running) {
++		for (i = 0; i < AL_LAST_MS / 50u && al_e->busy(); i++)
++			mdelay(50);
++		RA_NetLink_Quit();
++		al_end = true;
++		for (i = 0; i < 80 && !(al_check_parked && al_net_parked); i++)
++			mdelay(100);
++	}
++	if (!al_e || !al_running || !al_check_parked)
++		return;
++	if (f_open_char(&f, AL_REPORT, FA_OPEN_EXISTING | FA_READ) != FR_OK)
++		return;
++	f_close(&f);
++	/* what happened, for a look afterwards (never the account) */
++	n = al_e->report(al_text, sizeof(al_text) - 1200);
++	n += _sprintf(al_text + n, "recorded %u (%u by the agent, %u not), ring full %u, skipped %u %u %u, furthest behind %u bytes, lists %u, longest wait %u us, made way %u\r\n",
++	              ra_frame_counter, al_by_agent, al_by_us, ra_st_drop, al_skip_seq, al_skip_gen, al_skip_torn, al_behind, al_lists, al_loop_max / 1000u * 527u, al_yields);
++	n += _sprintf(al_text + n, "pointers: %u frames brought more bytes, %u at most, cut short %u; agent: %u us at most\r\n",
++	              al_added, al_added_max, al_cut, ra_ppc_ready ? ((rappc_pst_t *)ra_ppc_pst)->t_max * 2u / 81u : 0);
++	n += _sprintf(al_text + n, "a check by itself: average %u us, longest %u us; main loop: %u rounds of %u us, pauses %u us, %u longer ones\r\n",
++	              al_own / (al_own_n ? al_own_n : 1) * 16u * 527u / 1000u, al_own_max / 1000u * 527u, al_main_n,
++	              al_main / (al_main_n ? al_main_n : 1) * 16u * 527u / 1000u, al_paused / (al_main_n ? al_main_n : 1) * 16u * 527u / 1000u, al_long);
++	n += _sprintf(al_text + n, "closing: check thread %s, network thread %s\r\n", al_check_parked ? "ok" : "stuck", al_net_parked ? "ok" : "stuck");
++	if (f_open_char(&f, AL_REPORT, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) {
++		f_write(&f, al_text, n, &w);
++		f_close(&f);
++	}
++}
+diff --git a/kernel/ra_engine.h b/kernel/ra_engine.h
+new file mode 100644
+index 0000000..ddb0066
+--- /dev/null
++++ b/kernel/ra_engine.h
+@@ -0,0 +1,61 @@
++/*
++ * ra_engine.h: what Nintendont's kernel and the RA-WiiFi engine agree on.
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The engine (rcheevos + HTTPS) is a program of its own in MEM2, linked at
++ * RA_ENG_BASE. The loader unpacks it there next to the kernel; the kernel
++ * checks it, clears its .bss and calls it through this table. It never calls
++ * IOS itself: everything it needs from the console is in ra_eng_host.
++ */
++#ifndef RA_ENGINE_H
++#define RA_ENGINE_H
++
++#define RA_ENG_BASE    0x12800000u     /* free in Nintendont: above the disc drive's buffers (0x12000000-0x127FFFFF), */
++#define RA_ENG_END     0x12E80000u     /* below DI_READ_BUFFER. Triforce games use 0x12A80000 and up: no engine for them */
++#define RA_ENG_CODE    0x00050000u     /* code, data and .bss */
++#define RA_ENG_RING    (RA_ENG_BASE + RA_ENG_CODE)   /* recorded frames, kernel -> engine */
++#define RA_ENG_RING_SZ 0x00030000u
++#define RA_ENG_WORK    (RA_ENG_RING + RA_ENG_RING_SZ)   /* the engine's own: buffers, then its heap */
++#define RA_ENG_MAGIC   0x52414547u     /* "RAEG" */
++#define RA_ENG_ABI     2u
++#define RA_ENG_WATCH   6144u           /* most bytes watched (the kernel's RA_MAX_WATCH) */
++
++typedef struct {
++	unsigned int (*ticks)(void);                           /* 1.898 MHz */
++	void (*sleep_ms)(int ms);
++	/* network thread only; < 0 = failed */
++	int  (*resolve)(const char *name, unsigned int *ip);
++	int  (*connect)(unsigned int ip, unsigned int port);
++	int  (*recv)(int s, void *buf, unsigned int len, unsigned int timeout_ms);
++	int  (*send)(int s, const void *buf, unsigned int len);
++	void (*close)(int s);
++	void (*unlocked)(unsigned int id, unsigned int points); /* check thread */
++	const char *user, *token, *hash;                       /* hash: 32 hex digits */
++	unsigned int days;                                     /* a date the certificates are checked against, at least */
++	const unsigned char *ca;                               /* the app's list of authorities (may be 0) */
++	unsigned int ca_len;
++	char game_id[8];
++} ra_eng_host;
++
++enum { RA_ENG_LOADING, RA_ENG_LOADED, RA_ENG_NOTHING, RA_ENG_TROUBLE };   /* state(); TROUBLE: it keeps trying */
++enum { RA_ENG_OK, RA_ENG_GREW, RA_ENG_NEW_LIST };                         /* record(): is there another list? */
++
++typedef struct {
++	unsigned int magic, abi, file_size, crc;   /* crc: CRC-32 of the file with this field 0 */
++	unsigned int bss_start, bss_end;
++	int  (*init)(const ra_eng_host *host);     /* 0 = ready */
++	/* check thread */
++	int  (*idle)(void);                        /* while no frames come; returns the state */
++	int  (*start)(void);                       /* the achievements are loaded: makes the first list */
++	int  (*follow)(void *area);                /* then: the pointers' plan into a raf_area (ra_follow.h) */
++	int  (*record)(const unsigned char *rec, unsigned int len);
++	/* The addresses to watch. A list only ever grows; another "seq" is another list. May be
++	 * called in the middle of anything else here, by a thread that can't be interrupted by it. */
++	const unsigned int *(*list)(unsigned int *count, unsigned int *seq);
++	int  (*busy)(void);                        /* requests still on their way to the site */
++	/* network thread */
++	int  (*net_step)(void);                    /* one request; 0 = there was none */
++	unsigned int (*report)(char *buf, unsigned int cap);   /* text; its length */
++} ra_eng;
++
++#endif
+diff --git a/kernel/ra_exit.c b/kernel/ra_exit.c
+new file mode 100644
+index 0000000..b4b996e
+--- /dev/null
++++ b/kernel/ra_exit.c
+@@ -0,0 +1,305 @@
++/*
++ * ra_exit.c — RA-WiiFi: watches the way back to the loader after a game.
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * When this kernel is done, the PPC runs the stub the loader left (0x80001800), which asks ES to
++ * launch the loader's title. That replaces this kernel. If we are still here seconds later, the
++ * launch got stuck. Then:
++ *   1. what the PPC asked for since, and where it stopped, goes to /ra_exit.txt (SD card only);
++ *   2. the launch is asked for from this side;
++ *   3. if that doesn't work either, the console is reset: the Wii Menu instead of a freeze.
++ * The disc-slot light: on = the kernel's own cleanup, blinking = done, waiting for the launch.
++ */
++#include "global.h"
++#include "syscalls.h"
++#include "string.h"
++#include "vsprintf.h"
++#include "ipc.h"
++#include "common.h"
++#include "Config.h"
++#include "SDI.h"
++#include "ff_utf8.h"
++#include "ra_module.h"
++#include "ra_exit.h"
++
++#define HW_RESETS_          0x0D800194u  /* bit 0 = 0: the whole system */
++#define CLEANUP_MS          20000u       /* (up to 8 s of it is RA_Stop's own wait) */
++#define STUCK_MS            5000u
++#define QUICK_MS            700u         /* ... if the PPC never even got to resetstub's main (it takes ms) */
++#define LAUNCH_MS           20000u       /* for 1. and 2. together, after STUCK_MS */
++#define STUB_COPY           0x13010010u  /* (loader/source/main.c) */
++#define RESET_COPY          0x13011800u  /* (32-byte aligned; the stub starts at +0x10) */
++#define SEEN                40
++
++extern char __ra_dog_stack_addr, __ra_dog_stack_size, __ra_help_stack_addr, __ra_help_stack_size;
++
++struct seen { u16 ms, ctrl; u32 msg, w[8]; };
++static struct seen seen[SEEN];
++static u32 nseen, lost;
++static volatile bool done, helping;
++static FATFS fs __attribute__((aligned(32)));
++static FIL file __attribute__((aligned(32)));
++static char text[256] __attribute__((aligned(32)));
++static u8 es_id[32] __attribute__((aligned(32))), es_n[32] __attribute__((aligned(32)));
++static u8 es_views[0xD8 * 4] __attribute__((aligned(32)));
++static ioctlv es_v[4] __attribute__((aligned(32)));
++
++static void light(bool on)
++{
++	set32(HW_GPIO_ENABLE, GPIO_SLOT_LED);
++	clear32(HW_GPIO_DIR, GPIO_SLOT_LED);
++	clear32(HW_GPIO_OWNER, GPIO_SLOT_LED);
++	if (on)
++		set32(HW_GPIO_OUT, GPIO_SLOT_LED);
++	else
++		clear32(HW_GPIO_OUT, GPIO_SLOT_LED);
++}
++
++static bool ram(u32 a, u32 n)
++{
++	return !(a & 3) && (a + n <= 0x01800000u || (a >= 0x10000000u && a + n <= 0x14000000u));
++}
++
++/* the PPC's request to this processor, if it isn't the one seen last */
++static void look(u32 ms)
++{
++	struct seen s, *l = nseen ? &seen[nseen - 1] : NULL;
++	u32 i;
++
++	s.ms = ms;
++	s.ctrl = read32(HW_IPC_PPCCTRL);
++	s.msg = read32(HW_IPC_PPCMSG);
++	for (i = 0; i < 8; i++)
++		s.w[i] = 0;
++	if (ram(s.msg, 32)) {
++		sync_before_read((void *)(s.msg & ~31u), 64);
++		for (i = 0; i < 8; i++)
++			s.w[i] = read32(s.msg + i * 4);
++	}
++	if (l && l->ctrl == s.ctrl && l->msg == s.msg && !memcmp(l->w, s.w, sizeof(s.w)))
++		return;
++	if (nseen == SEEN) {            /* keep the start and the end */
++		memcpy(&seen[SEEN / 2], &seen[SEEN / 2 + 1], sizeof(s) * (SEEN / 2 - 1));
++		nseen--;
++		lost++;
++	}
++	seen[nseen++] = s;
++}
++
++static void put(void)
++{
++	UINT n;
++	f_write(&file, text, strlen(text), &n);
++}
++
++static void words(const char *what, u32 a, u32 n)
++{
++	u32 i, k = _sprintf(text, "%s %08x:", what, a);
++	sync_before_read((void *)(a & ~31u), (n * 4 + 63) & ~31u);
++	for (i = 0; i < n; i++)
++		k += _sprintf(text + k, " %08x", read32(a + i * 4));
++	_sprintf(text + k, "\r\n");
++	put();
++}
++
++static bool card(bool on)
++{
++	static const WCHAR root[2] = { '/', 0 };
++	if (ConfigGetConfig(NIN_CFG_USB))
++		return false;
++	if (on) {
++		if (SDHCInit() != 1)
++			return false;
++		if (f_mount(&fs, root, 1) == FR_OK)
++			return true;
++	} else {
++		f_mount(NULL, root, 1);
++	}
++	SDHCShutdown();
++	return false;
++}
++
++static bool reports;                 /* /ra_exit.txt is there: someone wants to know */
++
++static void report(u32 title_hi, u32 title_lo)
++{
++	u32 i;
++
++	if (!card(true))
++		return;
++	reports = f_open_char(&file, "/ra_exit.txt", FA_OPEN_EXISTING | FA_READ) == FR_OK;
++	if (reports)
++		f_close(&file);
++	if (reports && f_open_char(&file, "/ra_exit.txt", FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) {
++		_sprintf(text, "RA-WiiFi: the way back from a game got stuck\r\ntitle %08x-%08x\r\n", title_hi, title_lo);
++		put();
++		words("ppc", RA_EXIT_STEP_PHYS, 4);
++		words("stub", STUB_COPY, 4);
++		words("stub now", 0x1800, 4);
++		words("title now", 0x2660, 8);
++		words("0x4000", 0x4000, 4);
++		{
++			u32 bad = 0, first = 0, sum = 0, w;
++			sync_before_read((void *)0x4000, 0x1800);
++			sync_before_read((void *)RESET_COPY, 0x1820);
++			for (i = 0; i < 0x1800; i += 4) {
++				w = read32(RESET_COPY + 0x10 + i);
++				sum = (sum << 1 | sum >> 31) ^ w;
++				if (read32(0x4000 + i) != w && !bad++)
++					first = i;
++			}
++			_sprintf(text, "reset stub sum %08x, %d words differ, first at %x\r\n", sum, bad, first);
++			put();
++		}
++		_sprintf(text, "ipc %08x %08x %08x %08x irq %08x %08x %08x %08x\r\n", read32(HW_IPC_PPCMSG),
++		         read32(HW_IPC_PPCCTRL), read32(HW_IPC_ARMMSG), read32(HW_IPC_ARMCTRL), read32(HW_PPCIRQFLAG),
++		         read32(HW_PPCIRQMASK), read32(HW_ARMIRQFLAG), read32(HW_ARMIRQMASK));
++		put();
++		for (i = 0; i < nseen; i++) {
++			struct seen *s = &seen[i];
++			_sprintf(text, "%d ms ctrl %x msg %08x: %d %d %d | %08x %08x %08x %08x %08x\r\n", s->ms, s->ctrl, s->msg,
++			         s->w[0], s->w[1], s->w[2], s->w[3], s->w[4], s->w[5], s->w[6], s->w[7]);
++			put();
++		}
++		_sprintf(text, "%d more in between\r\n", lost);
++		put();
++		f_close(&file);
++	}
++	card(false);
++}
++
++/* what the stub does: 1 = no such title, else ES's answer (a launch that works never returns) */
++static s32 launch(u32 hi, u32 lo, u32 *step)
++{
++	static char dev[] __attribute__((aligned(32))) = "/dev/es";
++	s32 fd, r;
++	u32 n;
++
++	*step = 1;
++	fd = IOS_Open(dev, 0);
++	if (fd < 0)
++		return fd;
++	*step = 2;
++	*(vu32 *)es_id = hi;
++	*(vu32 *)(es_id + 4) = lo;
++	es_v[0].data = es_id;
++	es_v[0].len = 8;
++	es_v[1].data = es_n;
++	es_v[1].len = 4;
++	sync_after_write(es_id, 32);
++	sync_after_write(es_n, 32);
++	sync_after_write(es_v, sizeof(es_v));
++	r = IOS_Ioctlv(fd, 0x12, 1, 1, es_v);
++	sync_before_read(es_n, 32);
++	n = *(vu32 *)es_n;
++	if (r < 0 || !n || n > 4)
++		goto out;
++	*step = 3;
++	es_v[2].data = es_views;
++	es_v[2].len = 0xD8 * n;
++	sync_after_write(es_views, sizeof(es_views));
++	sync_after_write(es_v, sizeof(es_v));
++	r = IOS_Ioctlv(fd, 0x13, 2, 1, es_v);
++	if (r < 0)
++		goto out;
++	*step = 4;
++	es_v[1].data = es_views;
++	es_v[1].len = 0xD8;
++	sync_after_write(es_v, sizeof(es_v));
++	r = IOS_Ioctlv(fd, 0x08, 2, 0, es_v);
++out:
++	IOS_Close(fd);
++	return r;
++}
++
++/* The PPC stopped between this kernel's last word and resetstub's main (Mario Golf does that every
++ * time, reason unknown): nothing has been asked of ES yet, so there's nothing to wait for. */
++static bool ppc_gone(void)
++{
++	u32 s;
++	sync_before_read((void *)RA_EXIT_STEP_PHYS, 32);
++	s = read32(RA_EXIT_STEP_PHYS);
++	return s == 1 || s >= 16;
++}
++
++static u32 helper(void *arg)
++{
++	const u8 *b = (const u8 *)(STUB_COPY + 0xE62);  /* where the stub keeps its title */
++	u32 hi = 1, lo = 2, step = 0;
++	s32 r;
++	(void)arg;
++
++	sync_before_read((void *)STUB_COPY, 0x1000);
++	if (read32(STUB_COPY + 4) == 0x53545542 && read32(STUB_COPY + 8) == 0x48415858) {
++		hi = b[0] << 24 | b[1] << 16 | b[8] << 8 | b[9];
++		lo = b[4] << 24 | b[5] << 16 | b[12] << 8 | b[13];
++	}
++	report(hi, lo);
++	r = launch(hi, lo, &step);
++	if (card(true)) {
++		if (reports && f_open_char(&file, "/ra_exit.txt", FA_OPEN_EXISTING | FA_WRITE) == FR_OK) {
++			f_lseek(&file, f_size(&file));
++			_sprintf(text, "launch from here: step %d, answer %d\r\n", step, r);
++			put();
++			f_close(&file);
++		}
++		card(false);
++	}
++	helping = false;
++	for (;;)
++		mdelay(1000);
++	return 0;
++}
++
++static u32 dog(void *arg)
++{
++	u32 ms = 0, i;
++	bool on = true;
++	s32 t;
++	(void)arg;
++
++	for (; !done; ms += 125) {
++		if (ms >= CLEANUP_MS)
++			clear32(HW_RESETS_, 1);
++		mdelay(125);
++	}
++	for (ms = 0; ms < STUCK_MS && !(ms >= QUICK_MS && ppc_gone()); ms += 2) {
++		look(ms);
++		if (ms % 126 == 0) {
++			on = !on;
++			light(on);
++		}
++		mdelay(2);
++	}
++	helping = true;
++	t = (s32)do_thread_create(helper, (u32 *)&__ra_help_stack_addr, (u32)(&__ra_help_stack_size), RA_THREAD_PRIO);
++	if (t >= 0)
++		thread_continue(t);
++	for (i = 0; i < LAUNCH_MS / 250 && t >= 0 && helping; i++) {
++		on = !on;
++		light(on);
++		mdelay(250);
++	}
++	for (;;) {
++		clear32(HW_RESETS_, 1);
++		mdelay(1000);
++	}
++	return 0;
++}
++
++void RA_ExitBegin(void)
++{
++	s32 t;
++	light(true);
++	write32(RA_EXIT_STEP_PHYS, 0);
++	sync_after_write((void *)RA_EXIT_STEP_PHYS, 32);
++	t = (s32)do_thread_create(dog, (u32 *)&__ra_dog_stack_addr, (u32)(&__ra_dog_stack_size), RA_THREAD_PRIO);
++	if (t >= 0)
++		thread_continue(t);
++}
++
++void RA_ExitCleaned(void)
++{
++	light(false);
++	done = true;
++}
+diff --git a/kernel/ra_exit.h b/kernel/ra_exit.h
+new file mode 100644
+index 0000000..e8a6c07
+--- /dev/null
++++ b/kernel/ra_exit.h
+@@ -0,0 +1,14 @@
++/* ra_exit.h — RA-WiiFi: watches the way back to the loader (ra_exit.c).
++ * SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _RA_EXIT_H_
++#define _RA_EXIT_H_
++
++/* the PPC's own steps: 1 = the kernel answered (PADReadGC.c), 2 = resetstub runs,
++ * 3 = into the loader's stub, 4 = no such stub: launching the Wii Menu;
++ * between 1 and 2: 16 = the stub is copied (PADReadGC.c), 17-22 = resetstub/crt0.S */
++#define RA_EXIT_STEP_PHYS 0x13004E60u
++
++void RA_ExitBegin(void);      /* the kernel starts its cleanup */
++void RA_ExitCleaned(void);    /* ... is done with it; the PPC goes on */
++
++#endif
+diff --git a/kernel/ra_follow.h b/kernel/ra_follow.h
+new file mode 100644
+index 0000000..357a22a
+--- /dev/null
++++ b/kernel/ra_follow.h
+@@ -0,0 +1,154 @@
++/*
++ * ra_follow.h: following a set's pointers in the moment a frame is recorded.
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The recorder reads a list of addresses. A pointer that moves leads to bytes that aren't on
++ * it, and asking for them afterwards would give a later moment's values. So the recorder knows
++ * how the set's pointers are worked out (the plan, made once by gc_update.c), works them out
++ * itself, and adds every byte that isn't on the list to the same frame, with its address.
++ *
++ * Three programs share this: the engine (makes the plan), the kernel (keeps the table of what
++ * is on the list; walks when the agent can't) and the agent on the game's processor (walks).
++ * All of them big-endian. The includer defines raf_u32, raf_u16 and raf_u8.
++ */
++#ifndef RA_FOLLOW_H
++#define RA_FOLLOW_H
++
++#define RAF_NODES  2048u
++#define RAF_LEAVES 4096u
++#define RAF_LINES  4096u               /* a power of 2 */
++#define RAF_FILL   3072u               /* more lines aren't entered: their bytes are sent although listed */
++#define RAF_EX     0x2A00u             /* room for one frame's added bytes, its length included */
++#define RAF_SLOTS  3u
++#define RAF_RAM    0x01800000u
++#define RAF_NONE   0xFFFFu
++#define RAF_CUT    0x8000u             /* in a length: there was more */
++#define RAF_RUN    64u                 /* most bytes of one leaf */
++
++/* A value: from memory, or worked out from earlier ones. A missing input is the constant k. */
++enum { RAF_READ,                       /* n bytes at a + b (byte 0 lowest); 0 outside the RAM */
++       RAF_ADD, RAF_SUB, RAF_RSUB, RAF_AND, RAF_XOR, RAF_MUL, RAF_DIV, RAF_MOD,
++       RAF_VIEW,                       /* a turned around if b, then >> n, then & k */
++       RAF_PREV,                       /* a, one frame earlier */
++       RAF_PRIOR };                    /* the last value of a that was another one */
++typedef struct {
++	raf_u32 k;
++	raf_u16 a, b;
++	raf_u8 op, n;
++	raf_u16 leaves;                /* how many of the leaves (in order) are read at this value + off */
++} raf_node;
++
++typedef struct {
++	raf_u32 nodes, leaves, pad[6];
++	raf_node node[RAF_NODES];
++	raf_u32 off[RAF_LEAVES];
++	raf_u8 len[RAF_LEAVES];
++	raf_u32 line[RAF_LINES][2];    /* on the list: address / 32 + 1, a bit per byte. By raf_slot */
++	raf_u8 ex[RAF_SLOTS][RAF_EX];  /* length (32 bits), then each: (bytes - 1) << 25 | address, the bytes */
++} raf_area;
++
++/* the walker's own */
++typedef struct { raf_u32 *v, *prev, *base, *ok; } raf_state;   /* ok: a bit each: its leaves are all listed at "base" */
++
++static inline raf_u32 raf_slot(raf_u32 line) { return (line * 0x9E3779B1u) >> 20; }
++
++/* The byte goes on the list (kernel). 0 = the table is as full as it may get. */
++static inline raf_u32 raf_enter(raf_area *p, raf_u32 a, raf_u32 *lines)
++{
++	raf_u32 t = (a >> 5) + 1u, s = raf_slot(t);
++	while (p->line[s][0] != t) {
++		if (!p->line[s][0]) {
++			if (*lines >= RAF_FILL) return 0;
++			++*lines;
++			p->line[s][0] = t;
++			break;
++		}
++		s = (s + 1u) & (RAF_LINES - 1u);
++	}
++	p->line[s][1] |= 1u << (a & 31u);
++	return s + 1u;
++}
++
++/* Is this byte range on the list? (outside the RAM counts as yes) */
++static inline int raf_listed(const raf_area *p, raf_u32 a, raf_u32 n)
++{
++	while (n) {
++		raf_u32 o = a & 31u, m = 32u - o < n ? 32u - o : n, w, s;
++		if (a >= RAF_RAM) {            /* (a range may go on at 0) */
++			if (a + n >= n) return 1;
++			n += a; a = 0;
++			continue;
++		}
++		w = (m == 32u ? 0xFFFFFFFFu : (1u << m) - 1u) << o;
++		for (s = raf_slot((a >> 5) + 1u); p->line[s][0] != (a >> 5) + 1u; s = (s + 1u) & (RAF_LINES - 1u))
++			if (!p->line[s][0]) return 0;
++		if (w & ~p->line[s][1]) return 0;
++		a += m; n -= m;
++	}
++	return 1;
++}
++
++#ifdef RAF_BYTE                        /* RAF_BYTE(address): a byte of the game's memory, now */
++typedef struct { raf_u8 *out; raf_u32 at, cut; } raf_out;
++
++static void raf_add(raf_out *o, raf_u32 a, raf_u32 n)
++{
++	raf_u32 h, i;
++	if (a >= RAF_RAM && a + n < n) { n += a; a = 0; }
++	if (a >= RAF_RAM || !n) return;
++	if (n > RAF_RAM - a) n = RAF_RAM - a;
++	if (o->at + 4u + n > RAF_EX - 4u) { o->cut = RAF_CUT; return; }
++	h = (n - 1u) << 25 | a;
++	for (i = 0; i < 4u; i++) o->out[o->at++] = (raf_u8)(h >> (24u - 8u * i));
++	for (i = 0; i < n; i++) o->out[o->at++] = RAF_BYTE(a + i);
++}
++
++/* One frame. out: RAF_EX - 4 bytes. Returns the length, with RAF_CUT if not everything fitted.
++ * fresh: the list was made anew, or this is the first walk. */
++static raf_u32 raf_walk(const raf_area *p, const raf_state *s, raf_u8 *out, int fresh)
++{
++	raf_u32 i, k, l = 0;
++	raf_out o;
++	o.out = out; o.at = 0; o.cut = 0;
++	if (fresh) for (i = 0; i < (RAF_NODES + 31u) / 32u; i++) s->ok[i] = 0;
++	for (i = 0; i < p->nodes; i++) {
++		const raf_node *n = &p->node[i];
++		raf_u32 a = n->a < i ? s->v[n->a] : n->k, b = n->b < i ? s->v[n->b] : n->k, v = 0;
++		switch (n->op) {
++		case RAF_READ:
++			if (n->a != RAF_NONE) a += b;
++			if (!raf_listed(p, a, n->n)) raf_add(&o, a, n->n);
++			if (a < RAF_RAM && a + n->n <= RAF_RAM)
++				for (k = 0; k < n->n; k++) v |= (raf_u32)RAF_BYTE(a + k) << (8u * k);
++			break;
++		case RAF_ADD:  v = a + b; break;
++		case RAF_SUB:  v = a - b; break;
++		case RAF_RSUB: v = b - a; break;
++		case RAF_AND:  v = a & b; break;
++		case RAF_XOR:  v = a ^ b; break;
++		case RAF_MUL:  v = a * b; break;
++		case RAF_DIV:  v = b ? a / b : 0; break;
++		case RAF_MOD:  v = b ? a % b : 0; break;
++		case RAF_VIEW:
++			if (n->b) a = a >> 24 | (a >> 8 & 0xFF00u) | (a & 0xFF00u) << 8 | a << 24;
++			v = a >> n->n & n->k;
++			break;
++		case RAF_PREV: v = n->a < i ? s->prev[n->a] : 0; break;
++		case RAF_PRIOR: v = n->a < i && s->prev[n->a] != a ? s->prev[n->a] : s->v[i]; break;
++		default: break;
++		}
++		s->prev[i] = s->v[i];
++		s->v[i] = v;
++		if (n->leaves && !((s->ok[i >> 5] >> (i & 31u) & 1u) && s->base[i] == v)) {
++			raf_u32 all = 1;
++			for (k = l; k < l + n->leaves; k++)
++				if (!raf_listed(p, v + p->off[k], p->len[k])) { raf_add(&o, v + p->off[k], p->len[k]); all = 0; }
++			s->base[i] = v;
++			if (all) s->ok[i >> 5] |= 1u << (i & 31u); else s->ok[i >> 5] &= ~(1u << (i & 31u));
++		}
++		l += n->leaves;
++	}
++	return o.at | o.cut;
++}
++#endif
++#endif
+diff --git a/kernel/ra_module.c b/kernel/ra_module.c
+index ea49a69..f34e188 100644
+--- a/kernel/ra_module.c
++++ b/kernel/ra_module.c
+@@ -22,10 +22,14 @@
+ #include "syscalls.h"
+ #include "gc_ra_protocol.h"
+ #include "ra_module.h"
++#include "ra_exit.h"
+ #include "RealDI.h"   /* ReadRealDisc */
+ #include "ISO.h"      /* ISORead, ISOInit */
+ #include "md5.h"      /* md5_init / md5_append / md5_finish */
+ #include "ra_usb_link.h"
++#include "ra_net_link.h"
++#include "sock.h"
++#include "Config.h"
+ 
+ /* Console link: 1 = the adapter is on USB (the loader found it and handed its
+  * device id over — ra_usb_link.c), 0 = memory-card adapter in Slot B (EXI).
+@@ -43,7 +47,11 @@ static void ra_link_select(void)
+ 
+ /* USB exchange timeout: a reply is normally back in a few ms; this only
+  * bounds a stalled adapter (EXI used 100 ms for its INT wait). */
++#if RA_NET_LINK
++#define RA_USB_TIMEOUT_MS  1000u  /* Wi-Fi: a late reply is common, a lost one isn't */
++#else
+ #define RA_USB_TIMEOUT_MS  100u
++#endif
+ 
+ /* Game-image read-backend selectors (set during kernel init). */
+ extern u32 RealDiscCMD;   /* != 0 => physical disc (RealDI.c) */
+@@ -310,6 +318,13 @@ static int ra_phase_b(const void *tx, u32 tx_len, void *rx, u32 rx_len)
+ /* Fire-and-forget DEBUG_LOG so the ESP prints `msg` on its Serial monitor.
+  * Single CS-low write, no read/INT wait — the ESP parses the command from
+  * its rx buffer once the transaction completes. */
++#if RA_NET_LINK
++/* Log lines wait here for the network thread: only it uses the link once it runs. */
++#define RA_LINES 12
++static char ra_line[RA_LINES][65];
++static volatile u32 ra_line_in, ra_line_out;
++static bool ra_lines_on;
++#endif
+ static void ra_debug(const char *msg)
+ {
+ 	u8 buf[sizeof(ra_gc_header_t) + 1 + 64];
+@@ -323,6 +338,19 @@ static void ra_debug(const char *msg)
+ 	buf[sizeof(ra_gc_header_t)] = (u8)n;
+ 	memcpy(buf + sizeof(ra_gc_header_t) + 1, msg, n);
+ 
++#if RA_NET_LINK
++	if (ra_lines_on) {
++		if (ra_line_in - ra_line_out < RA_LINES) {
++			char *l = ra_line[ra_line_in % RA_LINES];
++			memcpy(l, msg, n);
++			l[n] = 0;
++			ra_line_in++;
++		}
++		return;
++	}
++	(void)RA_NetLink_Tell(buf, sizeof(ra_gc_header_t) + 1 + n);
++	return;
++#endif
+ 	if (ra_usb) {
+ 		/* USB: the ESP answers every request; read and drop its ACK. No
+ 		 * settle delay — the reply itself says the ESP is done. */
+@@ -433,11 +461,11 @@ static int ra_ppc_install(void)
+ 		return 0;
+ 	memcpy((void *)RAPPC_BASE_PHYS, rappc, rappc_size);
+ 	sync_after_write((void *)RAPPC_BASE_PHYS, (rappc_size + 31u) & ~31u);
+-	/* the image must end before the snapshot buffer at the area's tail */
++	/* the image must end before the recorder's values (RA_REC_VALS_PHYS) */
+ 	if (h->magic != RAPPC_MAGIC || h->version != RAPPC_VERSION ||
+ 	    h->slot_size != RAPPC_SLOT_SIZE ||
+ 	    h->image_end < RAPPC_BASE_EA + rappc_size ||
+-	    h->image_end - RAPPC_BASE_EA > RA_SNAP_TX_PHYS - RAPPC_BASE_PHYS ||
++	    h->image_end - RAPPC_BASE_EA > 0x30000u ||
+ 	    (h->entry >> 16) != (RAPPC_BASE_EA >> 16)) {
+ 		ra_ppc_failed = 1;
+ 		return 0;
+@@ -465,6 +493,90 @@ static int ra_ppc_install(void)
+ 	return 1;
+ }
+ 
++/* RA-WiiFi: show an icon (RAPPC_SHOW_*, rappc/ra_show.c); the trophy plays the chime too.
++ * RA thread only. */
++static void ra_show(u32 what)
++{
++	static u32 n;
++	rappc_ctl_t *c = (rappc_ctl_t *)ra_ppc_ctl;
++	if (!ra_ppc_ready)
++		return;
++	c->show = ++n << 8 | what;
++	sync_after_write((void *)ra_ppc_ctl, sizeof(rappc_ctl_t));
++}
++
++/* RA-WiiFi: AIInitDMA(address, bytes), the SDK function that hands the hardware the next piece
++ * of sound: the only one that stores the DSP registers' halves 0x5030, 0x5032 and 0x5036. Its
++ * first four instructions make way for a jump to the agent, which adds the chime. */
++static u32 ra_ai_at = 0;                /* 0 = not found: no chime */
++
++/* the jump; also after the same game was loaded again (its own instructions are back) */
++static void ra_ai_install(void)
++{
++	const rappc_head_t *h = (const rappc_head_t *)RAPPC_BASE_PHYS;
++	u32 k, tramp = h->ai_tramp & 0x1FFFFFFFu;
++
++	if (!ra_ai_at)
++		return;
++	for (k = 0; k < 16; k += 4)
++		if (read32(ra_ai_at + k) != read32(tramp + k))
++			return;                         /* there already, or other code */
++	write32(ra_ai_at, 0x3D800000u | (h->ai >> 16));         /* lis r12 */
++	write32(ra_ai_at + 4, 0x618C0000u | (h->ai & 0xFFFFu)); /* ori r12, r12 */
++	write32(ra_ai_at + 8, 0x7D8903A6u);                     /* mtctr r12 */
++	write32(ra_ai_at + 12, 0x4E800420u);                    /* bctr */
++	sync_after_write((void *)(ra_ai_at & ~0x1Fu), 0x40);
++}
++
++static void ra_ai_hook(u32 buf, u32 end)
++{
++	const rappc_head_t *h = (const rappc_head_t *)RAPPC_BASE_PHYS;
++	u32 a, tramp = h->ai_tramp & 0x1FFFFFFFu, k;
++
++	for (a = buf + 32; a + 160 <= end; a += 4) {
++		u32 w = read32(a), kind, at, s = 0, cc = 0;
++		if ((w >> 26) != 44 || ((w & 0xFFFFu) != 0x30 && (w & 0xFFFFu) != 0x5030))
++			continue;
++		kind = w & 0xF000u;
++		for (k = 1, at = 0x32; k < 24 && at; k++) {
++			w = read32(a + k * 4);
++			if (w == 0x4E800020u)
++				break;
++			if ((w >> 26) == 44 && (w & 0xFFFFu) == (kind | at))
++				at = (at == 0x32) ? 0x36 : 0;
++		}
++		if (at)
++			continue;
++		for (k = 1; k <= 30 && a - k * 4 >= buf && !s; k++) {
++			w = read32(a - k * 4);
++			if ((w & 0xFC1FFFFFu) == 0x3C00CC00u)           /* lis rX, 0xCC00 */
++				cc = 1;
++			if (a - k * 4 == buf || read32(a - k * 4 - 4) == 0x4E800020u || !read32(a - k * 4 - 4))
++				s = a - k * 4;
++		}
++		if (!s || !cc || a - s < 16)
++			continue;
++		for (k = 0; k < 4; k++) {                               /* they must not mind being moved */
++			w = read32(s + k * 4) >> 26;
++			if (w == 16 || w == 17 || w == 18 || w == 19)
++				break;
++		}
++		if (k < 4)
++			continue;
++		for (k = 0; k < 4; k++)
++			write32(tramp + k * 4, read32(s + k * 4));
++		a = (s + 16) | 0x80000000u;
++		write32(tramp + 16, 0x3D800000u | (a >> 16));           /* lis r12 */
++		write32(tramp + 20, 0x618C0000u | (a & 0xFFFFu));       /* ori r12, r12 */
++		write32(tramp + 24, 0x7D8903A6u);                       /* mtctr r12 */
++		write32(tramp + 28, 0x4E800420u);                       /* bctr */
++		sync_after_write((void *)tramp, 32);
++		ra_ai_at = s;
++		ra_ai_install();
++		return;
++	}
++}
++
+ /* the game's retraceCount EA, read by the agent (and published at 0x1020) */
+ static void ra_ppc_set_rt_ea(u32 ea)
+ {
+@@ -688,6 +800,9 @@ void RA_RetraceHook(u32 buf, u32 len)
+ 			same = (read32(ra_rt_target) == ra_rt_orig);
+ 		if (same) {
+ 			ra_rt_install();   /* same game: restore the stub the copy just wiped */
++#if RA_PPC_AGENT
++			ra_ai_install();
++#endif
+ 			return;
+ 		}
+ 		ra_rt_target = 0;      /* the code changed (reset / other DOL): rescan */
+@@ -728,6 +843,7 @@ void RA_RetraceHook(u32 buf, u32 len)
+ 		 * The game's thread has not run since the retrace: same frame state. */
+ 		u32 x = ra_rt_find_exit(t, end);
+ 		ra_ppc_set_rt_ea(ra_rt_count_ea);
++		ra_ai_hook(buf, end);
+ 		ra_rt_target = t;
+ 		if (x) {
+ 			ra_rt_hook_at   = x;
+@@ -1560,17 +1676,27 @@ static void ra_ppc_unlock(void)
+ 	sync_after_write((void *)ra_ppc_ctl, sizeof(rappc_ctl_t));
+ }
+ 
++#if RA_ALONE
++static void al_table(void);
++#endif
+ /* After a fire: publish every list/table change since the last one and, when
+  * the snapshot that used slot 'commit' went out, make it the walk history. */
+ static void ra_ppc_after(u32 commit)
+ {
+ 	rappc_ctl_t *c = (rappc_ctl_t *)ra_ppc_ctl;
+ 	int flat = ra_ppc_dirty_full || ra_ppc_dirty_from != 0xFFFFFFFFu;
+-	if (!ra_ppc_ready || ra_ppc_failed)
++	if (!ra_ppc_ready || ra_ppc_failed) {
++#if RA_ALONE
++		al_table();
++#endif
+ 		return;
++	}
+ 	if (!flat && !ra_ppc_dirty_chain && commit == RAPPC_NO_SLOT && ra_ppc_published)
+ 		return;
+ 	ra_ppc_lock();
++#if RA_ALONE
++	al_table();
++#endif
+ 	if (flat) {
+ 		u32 from = ra_ppc_dirty_full ? 0u : ra_ppc_dirty_from;
+ 		u32 n = ra_watch_count;
+@@ -1888,11 +2014,18 @@ static int ra_send_snapshot(void)
+  * 0 = the link is free for this fire (parsed, or nothing was posted, or that
+  * exchange failed and just lost its reply); <0 = still in flight after the
+  * timeout (skip this fire, like a blocking exchange that timed out). */
++#if RA_NET_LINK
++#define RA_REAP_TIMEOUT_MS  100u   /* a frame's reply: then skip a frame rather than stall */
++#define RA_HEARTBEAT        600
++#else
++#define RA_REAP_TIMEOUT_MS  RA_USB_TIMEOUT_MS
++#define RA_HEARTBEAT        30
++#endif
+ static u32 ra_pipe_wait_t = 0;   /* ticks spent waiting for replies (diag) */
+ /* loop split (ticks): collect (reap+parse), ADDR rounds + resync, snapshot,
+  * retrace wait; ADDR rounds sent */
+ static u32 ra_lp_col = 0, ra_lp_mid = 0, ra_lp_snp = 0, ra_lp_rtw = 0, ra_lp_nq = 0;
+-static int ra_snap_collect(void)
++static int __attribute__((unused)) ra_snap_collect(void)
+ {
+ 	s32 r;
+ 	u32 t0;
+@@ -1900,7 +2033,7 @@ static int ra_snap_collect(void)
+ 	if (!RA_UsbLink_Posted())
+ 		return 0;
+ 	t0 = read32(HW_TIMER);
+-	r = RA_UsbLink_Reap(RA_USB_TIMEOUT_MS);
++	r = RA_UsbLink_Reap(RA_REAP_TIMEOUT_MS);
+ 	ra_pipe_wait_t += read32(HW_TIMER) - t0;
+ 	if (r == RA_USBL_ETIMEOUT)
+ 		return -1;
+@@ -1936,10 +2069,306 @@ static int ra_send_addr_response(void)
+ 	return 0;
+ }
+ 
++#if RA_NET_LINK
++/* ========================================================================
++ * Frame stream (RA-WiiFi). A send over Wi-Fi takes ~15 ms while a game runs and
++ * its reply ~25 ms more, so one exchange per frame can't keep up with 60 frames
++ * a second. Here the RA thread records every frame (what changed since the one
++ * before) into a ring and never waits for the network; a second thread sends
++ * whatever has piled up as one batch and handles the reply, which confirms it.
++ *
++ * Batch (RA_CMD_SNAPSHOT_BATCH): u32 stream id, u32 first record number, u16
++ * count, then records: u16 length, u8 kind, u32 frame, and
++ *   full:  u16 list number, u16 count, the values
++ *   delta: a bitmap of the changed values, then those values in order
++ *   same:  nothing
++ * ======================================================================== */
++#define RA_CMD_SNAPSHOT_BATCH  0x0C
++enum { RA_REC_FULL, RA_REC_DELTA, RA_REC_SAME, RA_REC_ADDED = 0x80 };
++#define RA_REC_VALS_PHYS   0x131A0000u              /* this frame's values + the last recorded ones */
++#define RA_REC_VALS_SIZE   0x1800u                  /* = RA_MAX_WATCH */
++#if RA_ALONE
++#include "ra_engine.h"
++#define RA_RING_PHYS       RA_ENG_RING              /* (no batches: the engine reads it) */
++#define RA_RING_SIZE       RA_ENG_RING_SZ
++#else
++#define RA_RING_PHYS       (RA_REC_VALS_PHYS + 2u * RA_REC_VALS_SIZE)
++#define RA_RING_SIZE       (RA_SNAP_TX_PHYS - RA_RING_PHYS)
++#endif
++#define RA_BATCH_HDR       14u                      /* request header + id, number, count */
++#define RA_BATCH_MAX       120u                     /* records */
++#define RA_BATCH_WAIT_MS   2000u
++
++extern char __ra_net_stack_addr, __ra_net_stack_size;
++
++static volatile bool ra_streaming, ra_stopping, ra_parked, ra_net_parked;
++static volatile bool ra_hold, ra_rec_busy;          /* the watchlist is changing / a frame is being recorded */
++static volatile u32  ra_ring_head, ra_ring_tail;
++static volatile bool ra_need_full = true;
++static u32 ra_stream_id, ra_first_seq = 1;
++static u8 *ra_rec_cur = (u8 *)RA_REC_VALS_PHYS, *ra_rec_prev = (u8 *)(RA_REC_VALS_PHYS + RA_REC_VALS_SIZE);
++static u16 ra_rec_count, ra_rec_wl_seq;
++/* diag (per window) */
++static u32 ra_st_batches, ra_st_recs, ra_st_ticks, ra_st_max, ra_st_drop, ra_st_held, ra_st_bytes;
++
++/* Room for `need` bytes in one piece, or NULL. Writes only what the reader hasn't got to yet. */
++static u8 *ra_ring_room(u32 need)
++{
++	u8 *ring = (u8 *)RA_RING_PHYS;
++	u32 h = ra_ring_head, t = ra_ring_tail;
++	if (h < t)
++		return t - h > need ? ring + h : NULL;
++	if (RA_RING_SIZE - h > need)
++		return ring + h;
++	if (t <= need)
++		return NULL;
++	if (RA_RING_SIZE - h >= 2u)
++		ring[h] = ring[h + 1] = 0xFF;            /* the rest is unused: go on at the start */
++	ra_ring_head = 0;
++	return ring;
++}
++
++#if !RA_ALONE
++/* Record this frame. 0 = recorded, -1 = skipped (the app keeps its timers right by the frame numbers). */
++static int ra_record_frame(void)
++{
++	u16 count = ra_watch_count;
++	u32 nb = ((u32)count + 7u) / 8u, i, n = 0, len;
++	u32 ph0 = read32(HW_TIMER), ph1;
++	int ppc = 0, full;
++	u8 *r, *vals = ra_rec_cur;
++	static u32 last_frame;
++
++	if (ra_game_frame == last_frame && ra_frame_counter)
++		return -1;                                /* the same frame again: timers must not count it twice */
++	last_frame = ra_game_frame;
++	++ra_frame_counter;
++	ra_wb_publish();
++	ph1 = read32(HW_TIMER); ra_ph_pub += ph1 - ph0; ph0 = ph1;
++	ra_fresh_epoch = (ra_fresh_epoch >= RA_FRESH_EP_MASK) ? 1u : ra_fresh_epoch + 1u;
++	if (ra_fresh_epoch == 1u)
++		memset(ra_fresh_tab, 0, sizeof(ra_fresh_tab));
++#if RA_PPC_AGENT
++	ppc = ra_ppc_take(vals, count);
++	if (ppc < 0) {
++		if (++ra_ppc_bad_run >= RA_PPC_FAIL_SKIPS)
++			ra_ppc_failed = 1;
++		ra_ppc_after(RAPPC_NO_SLOT);
++		--ra_frame_counter;
++		return -1;
++	}
++	if (ppc > 0) {
++		ra_ppc_bad_run = 0;
++		ra_ppc_used++;
++		if (!ra_ppc_still()) {
++			ra_ppc_sk_torn++;
++			ra_ppc_after(RAPPC_NO_SLOT);
++			--ra_frame_counter;
++			return -1;
++		}
++	}
++	ra_ppc_was_on = (ppc > 0);
++#endif
++	if (!ppc)
++		for (i = 0; i < count; i++)
++			vals[i] = ra_read_mem1(ra_watchlist[i]);
++	ph1 = read32(HW_TIMER); ra_ph_val += ph1 - ph0; ph0 = ph1;
++
++	r = ra_ring_room(2u + 9u + nb + count);
++	if (!r) {
++		ra_st_drop++;
++		ra_need_full = true;                      /* the next one can't build on this one */
++	} else {
++		u8 *p = r + 2;
++		full = ra_need_full || count != ra_rec_count || ra_wl_seq != ra_rec_wl_seq;
++		p[1] = (u8)(ra_game_frame >> 24); p[2] = (u8)(ra_game_frame >> 16);
++		p[3] = (u8)(ra_game_frame >> 8);  p[4] = (u8)ra_game_frame;
++		if (!full) {
++			u8 *bm = p + 5, *out = bm + nb;
++			memset(bm, 0, nb);
++			for (i = 0; i < count; i += 4) {      /* (both are aligned and have room past the end) */
++				u32 k;
++				if (*(u32 *)(vals + i) == *(u32 *)(ra_rec_prev + i))
++					continue;
++				for (k = i; k < i + 4u && k < count; k++)
++					if (vals[k] != ra_rec_prev[k]) {
++						bm[k >> 3] |= (u8)(1u << (k & 7u));
++						out[n++] = vals[k];
++					}
++			}
++			p[0] = n ? RA_REC_DELTA : RA_REC_SAME;
++			len = n ? 5u + nb + n : 5u;
++		} else {
++			p[0] = RA_REC_FULL;
++			p[5] = (u8)(ra_wl_seq >> 8); p[6] = (u8)ra_wl_seq;
++			p[7] = (u8)(count >> 8);     p[8] = (u8)count;
++			memcpy(p + 9, vals, count);
++			len = 9u + count;
++		}
++		r[0] = (u8)(len >> 8);
++		r[1] = (u8)len;
++		ra_rec_count = count;
++		ra_rec_wl_seq = ra_wl_seq;
++		ra_rec_cur = ra_rec_prev;
++		ra_rec_prev = vals;
++		ra_need_full = false;
++		ra_ring_head = (u32)(r - (u8 *)RA_RING_PHYS) + 2u + len;
++	}
++	ra_ph_bld += read32(HW_TIMER) - ph0;
++#if RA_PPC_AGENT
++	ra_ppc_after(ppc > 0 ? ra_ppc_cur : RAPPC_NO_SLOT);
++#endif
++	return 0;
++}
++
++#endif
++#if RA_ALONE
++#include "ra_alone.h"
++#define ra_record_frame al_record_frame
++#else
++/* The oldest records, as many as fit, as one request. Its length, 0 = nothing to send. */
++static u32 ra_batch_build(u32 *count, u32 *next)
++{
++	const u8 *ring = (const u8 *)RA_RING_PHYS;
++	u8 *b = ra_snap_tx;
++	u32 pos = ra_ring_tail, head = ra_ring_head, len = RA_BATCH_HDR, n = 0;
++
++	while (pos != head && n < RA_BATCH_MAX) {
++		u32 l;
++		if (RA_RING_SIZE - pos < 2u || (ring[pos] == 0xFF && ring[pos + 1] == 0xFF)) {
++			pos = 0;
++			continue;
++		}
++		l = 2u + (((u32)ring[pos] << 8) | ring[pos + 1]);
++		if (len + l > RA_SNAP_TX_SIZE)
++			break;
++		memcpy(b + len, ring + pos, l);
++		len += l;
++		pos += l;
++		n++;
++	}
++	*count = n;
++	*next = pos;
++	if (!n)
++		return 0;
++	b[0] = RA_MAGIC_GC_TO_ESP;
++	b[1] = RA_CMD_SNAPSHOT_BATCH;
++	b[2] = (u8)((len - 4u) >> 8);           b[3] = (u8)(len - 4u);
++	b[4] = (u8)(ra_stream_id >> 24);        b[5] = (u8)(ra_stream_id >> 16);
++	b[6] = (u8)(ra_stream_id >> 8);         b[7] = (u8)ra_stream_id;
++	b[8] = (u8)(ra_first_seq >> 24);        b[9] = (u8)(ra_first_seq >> 16);
++	b[10] = (u8)(ra_first_seq >> 8);        b[11] = (u8)ra_first_seq;
++	b[12] = (u8)(n >> 8);                   b[13] = (u8)n;
++	return len;
++}
++
++static void ra_lines_send(void)
++{
++	while (ra_line_out != ra_line_in) {
++		const char *l = ra_line[ra_line_out % RA_LINES];
++		u8 b[sizeof(ra_gc_header_t) + 1 + 64];
++		u32 n = 0;
++		while (l[n]) n++;
++		b[0] = RA_MAGIC_GC_TO_ESP;
++		b[1] = RA_CMD_DEBUG_LOG;
++		b[2] = 0;
++		b[3] = (u8)(1 + n);
++		b[4] = (u8)n;
++		memcpy(b + 5, l, n);
++		if (RA_NetLink_Tell(b, 5 + n) < 0)
++			return;                               /* not connected / busy: later */
++		ra_line_out++;
++	}
++}
++
++/* Owns the link from here on; nothing else may use it. */
++static u32 RA_NetThread(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		u32 n, next, len, t0, dt;
++		s32 r;
++
++		if (ra_stopping) {
++			ra_lines_send();
++			RA_NetLink_Stop();
++			ra_net_parked = true;
++			for (;;)
++				mdelay(1000);
++		}
++		ra_lines_send();
++		len = ra_batch_build(&n, &next);
++		if (!len) {
++			udelay(2000);
++			continue;
++		}
++		memset(ra_snap_rx, 0, sizeof(ra_snap_rx));
++		t0 = read32(HW_TIMER);
++		r = RA_UsbLink_Xfer(ra_snap_tx, len, ra_snap_rx, sizeof(ra_snap_rx), 0, RA_BATCH_WAIT_MS);
++		if (r != 0) {
++			mdelay(20);                           /* sent again later; the app skips what it has */
++			continue;
++		}
++		dt = read32(HW_TIMER) - t0;
++		ra_st_batches++;
++		ra_st_recs += n;
++		ra_st_bytes += len;
++		ra_st_ticks += dt;
++		if (dt > ra_st_max) ra_st_max = dt;
++		ra_ring_tail = next;
++		ra_first_seq += n;
++
++		ra_hold = true;                           /* the reply may change the watchlist */
++		while (ra_rec_busy)
++			udelay(200);
++		ra_parse_response(ra_snap_rx);
++		if (ra_resync_pending) {
++			ra_resync_pending = 0;
++			if (ra_fetch_watchlist() == 0) {
++				ra_wl_seq = ra_resync_seq;
++				ra_debug("GC-RA RESYNC: watchlist re-fetched");
++			}
++			ra_need_full = true;
++		}
++		ra_hold = false;
++	}
++	return 0;
++}
++
++static void ra_stream_start(void)
++{
++	s32 id;
++	ra_stream_id = read32(HW_TIMER) | 1u;
++	id = (s32)do_thread_create(RA_NetThread, (u32 *)&__ra_net_stack_addr,
++	                           (u32)(&__ra_net_stack_size), RA_THREAD_PRIO);
++	if (id >= 0) {
++		ra_streaming = ra_lines_on = true;
++		thread_continue(id);
++	} else {
++		ra_debug("GC-RA no network thread!");
++	}
++}
++#endif /* RA_ALONE */
++#endif
++
+ /* ------------------------------------------------------------------------
+  * Background thread — post-boot watchlist fetch + SNAPSHOT loop.
+  * (The pre-boot handshake already drove LOAD_GAME -> GAME_LOADED.)
+  * ------------------------------------------------------------------------ */
++#if RA_NET_LINK
++#define RA_NET_APP_WAIT_MS   30000
++#define RA_NET_LOAD_WAIT_MS  120000
++#if !RA_ALONE
++static bool ra_late;                 /* the game started without the app */
++static char ra_md5[33];
++#endif
++static void ra_park(void)            /* done with the game's memory and the link, for good */
++{
++	ra_parked = true;
++	for (;;)
++		mdelay(1000);
++}
++#endif
+ static u32 RA_PollThread(void *arg)
+ {
+ 	int i;
+@@ -1959,12 +2388,48 @@ static u32 RA_PollThread(void *arg)
+ 
+ 	/* Let the game boot before we start (no VBI game-alive signal yet). */
+ 	mdelay(5000);
++#if RA_ALONE
++	{
++		bool loading = false;
++		al_want = true;
++		while (!al_go) {
++			if (ra_stopping || al_state == RA_ENG_NOTHING)
++				ra_park();
++			if (al_state != RA_ENG_LOADED && !loading) {
++				loading = true;
++				ra_show(RAPPC_SHOW_LOADING);
++			}
++			mdelay(20);
++		}
++		al_publish(RAPPC_NO_SLOT);        /* the first list */
++	}
++#elif RA_NET_LINK
++	/* The PC app wasn't there before the game started: keep looking for it. */
++	while (ra_late) {
++		s32 r;
++		if (ra_stopping)
++			ra_park();
++		r = RA_NetLink_Join();
++		if (r == 0) {
++			ra_show(RAPPC_SHOW_LOADING);
++			r = RA_NetLink_Hello(ra_md5, RA_NET_LOAD_WAIT_MS);
++			if (r != 0)
++				ra_show(RAPPC_SHOW_NONE);
++		}
++		if (r == 0)
++			ra_late = false;
++		else if (r == RA_NETL_NOTHING)
++			ra_park();               /* nothing for this game */
++		else
++			mdelay(100);
++	}
++#endif
+ 
+ 	/* Pull the watchlist (ESP is GAME_LOADED from the pre-boot handshake) via
+ 	 * Phase B GET_CHUNK. Retry a few times for safety (ra_fetch_watchlist resets
+ 	 * the count each call, so retries are clean). No IDENTIFY prime needed — the
+ 	 * legacy 2-tx required it; Phase B's INT handshake does not. */
+-	{
++	if (!RA_ALONE) {
+ 		int wr = -1, attempt;
+ 		for (attempt = 0; attempt < 5; attempt++) {
+ 			wr = ra_fetch_watchlist();
+@@ -2008,7 +2473,19 @@ static u32 RA_PollThread(void *arg)
+ 		u32 next_fire;
+ 		ra_start_tick = read32(HW_TIMER);
+ 		next_fire     = ra_start_tick + RA_FRAME_TICKS;
++#if RA_NET_LINK
++#if !RA_ALONE
++		ra_stream_start();
++#endif
++#if RA_PPC_AGENT
++		ra_show(RAPPC_SHOW_READY);
++#endif
++#endif
+ 		for (;;) {
++#if RA_NET_LINK
++			if (ra_stopping)         /* the game is being closed: its memory is no longer ours to touch */
++				ra_park();
++#endif
+ 			/* Frame clock. Baseline: 60 Hz HW_TIMER wall-clock (u32 subtraction
+ 			 * wraps correctly within the timer's ~38-min period). */
+ 			u32 hw_frame = (read32(HW_TIMER) - ra_start_tick) / RA_FRAME_TICKS;
+@@ -2137,7 +2614,22 @@ static u32 RA_PollThread(void *arg)
+ 			ra_game_frame = hw_frame;
+ #endif
+ 
+-#if RA_USB_PIPELINE && !RA_SNAP_TEST_CAP
++#if RA_NET_LINK
++			{
++				u32 st0 = read32(HW_TIMER), dt;
++				ra_rec_busy = true;
++				if (!ra_hold)
++					(void)ra_record_frame();
++				else
++					ra_st_held++;
++				ra_rec_busy = false;
++				dt = read32(HW_TIMER) - st0;
++				ra_lp_snp += dt;
++				ra_snap_t_sum += dt; ra_snap_t_n++;
++				if (dt > ra_snap_t_max) ra_snap_t_max = dt;
++			}
++			if (0)
++#elif RA_USB_PIPELINE && !RA_SNAP_TEST_CAP
+ 			if (ra_usb) {
+ 				/* PIPELINE: last fire's reply first (it may carry ADDR_QUERY /
+ 				 * mutations / a RESYNC), its ADDR_RESPONSE rounds and the resync
+@@ -2207,6 +2699,9 @@ static u32 RA_PollThread(void *arg)
+ 			if (ra_ach_fired) {
+ 				ra_ach_fired = 0;
+ 				ra_celeb = RA_CELEB_FRAMES;
++#if RA_NET_LINK && RA_PPC_AGENT
++				ra_show(RAPPC_SHOW_TROPHY);
++#endif
+ 				ra_debug("GC-RA *** ACHIEVEMENT UNLOCKED ***");
+ 			}
+ 			/* Celebrate while ra_celeb > 0: 3 pulses (on for RA_BLINK_HALF,
+@@ -2238,7 +2733,7 @@ static u32 RA_PollThread(void *arg)
+ 			 * below is already near its 128-byte worst case). */
+ 			{
+ 				static u32 fs_beat = 0;
+-				if (++fs_beat >= 300) {
++				if (++fs_beat >= (RA_NET_LINK ? 600 : 300)) {
+ 					char fm[96]; u32 fo = 0; const char *fp = "GC-RA fresh lines=";
+ 					fs_beat = 0;
+ 					while (*fp) fm[fo++] = *fp++;
+@@ -2341,11 +2836,31 @@ static u32 RA_PollThread(void *arg)
+ 					}
+ 					ra_snap_t_sum = ra_snap_t_max = ra_snap_t_n = 0;
+ 					ra_debug(fm);
++#if RA_NET_LINK
++					{
++						/* batches, frames in them, bytes; a batch and its reply, avg/max
++						 * ms; frames dropped (ring full) and held (list changing) */
++						u32 v[7], k, nb = ra_st_batches ? ra_st_batches : 1u;
++						v[0] = ra_st_batches; v[1] = ra_st_recs; v[2] = ra_st_bytes;
++						v[3] = (ra_st_ticks / nb) * 527u / 1000000u;
++						v[4] = ra_st_max * 527u / 1000000u;
++						v[5] = ra_st_drop; v[6] = ra_st_held;
++						fo = 0; fp = "GC-RA net bat/rec/B/avg/max/drop/held=";
++						while (*fp) fm[fo++] = *fp++;
++						for (k = 0; k < 7; k++) {
++							if (k) fm[fo++] = '/';
++							fo += ra_appdec(fm + fo, v[k]);
++						}
++						fm[fo] = 0;
++						ra_st_batches = ra_st_recs = ra_st_bytes = ra_st_ticks = ra_st_max = ra_st_drop = ra_st_held = 0;
++						ra_debug(fm);
++					}
++#endif
+ 				}
+ 			}
+ 
+ 			/* Heartbeat once a second: alive + count + applied seq. */
+-			if (++frames >= 30) {
++			if (++frames >= RA_HEARTBEAT) {
+ 				frames = 0;
+ 				o = 0;
+ 				m[o++]='s';m[o++]='n';m[o++]='a';m[o++]='p';m[o++]=' ';
+@@ -2731,6 +3246,118 @@ static void NORETURN ra_fatal(s32 stage, s32 detail)
+  * dump / timeout) and the console shuts down instead of silently playing
+  * without achievements.
+  * ------------------------------------------------------------------------ */
++
++#if RA_ALONE
++/* RA-WiiFi without a PC: the account from the console's storage, then the engine loads the
++ * achievements itself. Whatever goes wrong, the game starts. */
++static bool ra_ready = false;
++bool RA_Ready(void) { return ra_ready; }
++
++/* 1 = can't read the game, 2 = no Wi-Fi, 4 = no engine, 5 = nobody signed in, 6 = nothing for
++ * this game, 7 = not loaded yet (goes on in the game) */
++static void ra_net_give_up(s32 why)
++{
++	BootStatusError(17, why);
++	mdelay(why == 2 ? 15000 : 5000);
++}
++
++void RA_PreBootHandshake(void)
++{
++	char hdr[32];
++	u32 t;
++
++	BootStatus(14, 0, 0);
++	if (!RealDiscCMD && !FSTMode)
++		ISOInit();
++	if (ra_disc_read((u8 *)hdr, 0, 32) != 0 || ra_compute_gc_hash(ra_md5) != 0) {
++		ra_net_give_up(1);
++		return;
++	}
++	if (TRIGame || !al_engine()) {          /* (Triforce games use the engine's memory) */
++		ra_net_give_up(4);
++		return;
++	}
++	if (!al_account()) {
++		ra_net_give_up(5);
++		return;
++	}
++	BootStatus(12, 0, 0);
++	if (RA_NetLink_Start(hdr) != 0) {
++		ra_net_give_up(2);
++		return;
++	}
++	BootStatus(15, 0, 0);
++	if (!al_start(hdr)) {
++		ra_net_give_up(4);
++		return;
++	}
++	for (t = 0; t < AL_LOAD_MS && al_state != RA_ENG_LOADED && al_state != RA_ENG_NOTHING; t += 100u) {
++		if (al_state == RA_ENG_TROUBLE && t > 30000u)
++			break;                  /* the site doesn't answer: don't keep the player waiting */
++		mdelay(100);
++	}
++	if (al_state == RA_ENG_NOTHING) {
++		ra_net_give_up(6);
++		return;
++	}
++	ra_ready = true;
++	if (al_state != RA_ENG_LOADED)
++		ra_net_give_up(7);
++	else
++		BootStatus(16, 0, 0);
++}
++#elif RA_NET_LINK
++/* RA-WiiFi: the same preparation with the PC app at the other end. The game is
++ * identified first, so the app gets the hash in its first message. Anything
++ * that goes wrong is shown for a few seconds and the game starts without
++ * achievements. */
++static bool ra_ready = false;
++bool RA_Ready(void) { return ra_ready; }
++
++static void ra_net_give_up(s32 why)   /* 1 = can't read the game, 2 = no Wi-Fi, 3 = no app, 4 = nothing loaded */
++{
++	BootStatusError(17, why);
++	mdelay(why == 2 ? 15000 : 5000);   /* (no Wi-Fi: long enough for a photo of the details) */
++}
++
++void RA_PreBootHandshake(void)
++{
++	char hdr[32];
++	s32 r;
++
++	ra_link_select();
++	BootStatus(14, 0, 0);
++	if (!RealDiscCMD && !FSTMode)
++		ISOInit();
++	if (ra_disc_read((u8 *)hdr, 0, 32) != 0 || ra_compute_gc_hash(ra_md5) != 0) {
++		ra_net_give_up(1);
++		return;
++	}
++	BootStatus(12, 0, 0);
++	if (RA_NetLink_Start(hdr) != 0) {
++		ra_net_give_up(2);
++		return;
++	}
++	BootStatus(13, 0, 0);
++	if (RA_NetLink_WaitApp(RA_NET_APP_WAIT_MS) != 0) {
++		ra_late = ra_ready = true;
++		ra_net_give_up(3);
++		return;
++	}
++	BootStatus(15, 0, 0);
++	r = RA_NetLink_Hello(ra_md5, RA_NET_LOAD_WAIT_MS);
++	if (r != 0) {
++		if (r != RA_NETL_NOTHING)
++			ra_late = ra_ready = true;   /* the connection or the site: tried again in the game */
++		ra_net_give_up(4);
++		return;
++	}
++	ra_ready = true;
++	BootStatus(16, 0, 0);
++}
++#else
++bool RA_Ready(void) { return true; }
++
+ void RA_PreBootHandshake(void)
+ {
+ 	u8   hdr[32];
+@@ -2852,7 +3479,9 @@ void RA_PreBootHandshake(void)
+ 	BootStatus(16, 0, 0);
+ 	ra_debug("GC-RA PRE-BOOT done -> releasing game");
+ }
++#endif /* RA_NET_LINK */
+ 
++static bool ra_started;
+ void RA_Init(void)
+ {
+ 	/* Stack carved out of the kernel stack region by kernel.ld. */
+@@ -2870,6 +3499,46 @@ void RA_Init(void)
+ 	                                (u32 *)&__ra_stack_addr,
+ 	                                (u32)(&__ra_stack_size),
+ 	                                RA_THREAD_PRIO);
+-	if ((s32)ra_thread_id >= 0)
++	if ((s32)ra_thread_id >= 0) {
++		ra_started = true;
+ 		thread_continue(ra_thread_id);
++	}
+ }
++
++#if RA_NET_LINK
++/* The game is being closed (kernel main thread; the PPC waits until all is done). */
++#if !RA_ALONE
++void RA_Rest(bool in_use) { (void)in_use; udelay(20); }
++#endif
++
++void RA_Stop(void)
++{
++	u32 i;
++	RA_ExitBegin();
++#if RA_ALONE
++	ra_stopping = true;
++	if (ra_started)
++		for (i = 0; i < 40 && !ra_parked; i++)
++			mdelay(50);
++	al_finish();
++	if (!al_running)
++		RA_NetLink_Stop();
++#else
++	RA_NetLink_Quit();
++	ra_stopping = true;
++	if (ra_started)
++		for (i = 0; i < 80 && !(ra_parked && (ra_net_parked || !ra_streaming)); i++)
++			mdelay(100);
++	/* The network is up even if the app was never found: let go of it in every case. */
++	if (!ra_started || (ra_parked && !ra_streaming))
++		RA_NetLink_Stop();
++#endif
++	if (!ConfigGetConfig(NIN_CFG_BBA_EMU))
++		SOCKCloseFds();
++}
++
++void RA_Stopped(void)
++{
++	RA_ExitCleaned();
++}
++#endif
+diff --git a/kernel/ra_module.h b/kernel/ra_module.h
+index 1225f22..dee4d0c 100644
+--- a/kernel/ra_module.h
++++ b/kernel/ra_module.h
+@@ -119,6 +119,11 @@ void RA_RetraceHook(u32 buf, u32 len);
+  * below the patch area). 0,0 = none (GCT loaded / debugger): no write-back. */
+ void RA_SetFlushArea(u32 lo, u32 hi);
+ 
++/* The game is being closed: stop everything of ours and let go of the network, then
++ * (RA_Stopped) the rest of the kernel is done too. */
++void RA_Stop(void);
++void RA_Stopped(void);
++
+ /* RA background-thread priority (2026-06-23): created at 0x78 (= main/DI/HID/BT/SO
+  * tier) so the snapshot loop isn't preempted during its active EXI work — this
+  * ~doubled df/s on preemption-limited games (Melee 20→60). IOS only lets a
+@@ -140,7 +145,7 @@ void RA_SetFlushArea(u32 lo, u32 hi);
+  * asm is always present but dormant when the flag stays 0).
+  *
+  * RA_USE_RUMBLE — DISABLED (froze earlier; PADReadGC MotorCommand-force removed). */
+-#define RA_USE_OVERLAY        1
++#define RA_USE_OVERLAY        0   /* RA-WiiFi: its own icons instead (rappc/ra_show.c) */
+ #define RA_TROPHY_FLAG_PHYS   0x1008u   /* Starlet writes; codehandler reads (0xC0001008) */
+ #define RA_USE_RUMBLE         0
+ #define RA_RUMBLE_FLAG_PHYS   0x1B10u   /* (rumble disabled) */
+@@ -156,4 +161,11 @@ void RA_Init(void);
+  * real GameCube hash + LOAD_GAME + GAME_LOADED poll here. */
+ void RA_PreBootHandshake(void);
+ 
++/* The main loop's pause, in which the threads below it (checks, requests) get to run:
++ * 20 us as ever, longer while they have work. in_use: a drive or a memory card is waited for. */
++void RA_Rest(bool in_use);
++
++/* The handshake worked: there are achievements to watch for (else RA_Init isn't called). */
++bool RA_Ready(void);
++
+ #endif /* _RA_MODULE_H_ */
+diff --git a/kernel/ra_net_link.c b/kernel/ra_net_link.c
+new file mode 100644
+index 0000000..b7cb52f
+--- /dev/null
++++ b/kernel/ra_net_link.c
+@@ -0,0 +1,869 @@
++/*
++ * ra_net_link.c - RetroAchievements console link over Wi-Fi (RA-WiiFi).
++ *
++ * Stands in for ra_usb_link.c: same functions, same requests and replies. The
++ * other end is the RA-WiiFi app on a PC, which answers each request as the
++ * adapter does: one reply per request, in order.
++ *
++ * Wire: each message is a u16 big-endian length + bytes, over TCP. The Wii
++ * listens on RA_NET_TCP_PORT and answers "WIIRA?" broadcasts on
++ * RA_NET_UDP_PORT. First message: "WRA1", game ID (6), version, 0, hash (32),
++ * 'G' (GameCube), 1 = the game is starting / 0 = connected again during play.
++ * Answer: "RDY.." ready, "NON1" nothing for this game, "ERR1" + text.
++ *
++ * One thread uses this at a time: the kernel's main thread before the game
++ * starts, the RA thread after that.
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation version 2.
++ */
++#include "global.h"
++#include "common.h"
++#include "string.h"
++#include "syscalls.h"
++#include "sock.h"
++#include "ra_usb_link.h"
++#include "ra_net_link.h"
++
++#if RA_NET_LINK
++
++#define RA_NET_TCP_PORT  47831
++#define RA_NET_UDP_PORT  47830
++#define NET_VERSION      3
++
++#define SO_IOCTL_GETHOSTID  0x10   /* (not in sock.h: Nintendont doesn't use it) */
++#define AF_INET_        2
++#define TYPE_STREAM     1
++#define TYPE_DGRAM      2
++#define POLL_IN         0x0003
++#define POLL_BAD        0x00A0     /* error, not a socket */
++#define POLL_HUP        0x0040
++#define E_AGAIN         (-6)
++
++#define MIN_WAIT_MS     100        /* shortest wait for a request's reply */
++#define RETRY_TICKS     949219u    /* half a second: how often to look for the app again */
++
++typedef struct { s32 socket; u32 events; u32 revents; } pollsd;
++
++static s32 top = -1;               /* our own /dev/net/ip/top handle */
++static s32 lsock = -1, usock = -1, csock = -1;
++static u32 my_ip;
++static bool up;                    /* Wi-Fi is up and listening */
++static bool ready;                 /* the app said it's ready */
++static char game_id[6];
++static char hash[32];
++static u32 last_try;
++static bool kd_up;                 /* our KD start-up went through */
++static u32 found, found_at, rebuilt;  /* a search was answered and no connection came yet: since when */
++static bool found_wait;
++#define FOUND_TICKS     (5u * 1898437u)
++static volatile bool quit;         /* the game is being closed */
++
++static u32 params[16] ALIGNED(32);
++static u8  addr[32]   ALIGNED(32);
++static pollsd polls[4] ALIGNED(32);
++static u8  io[64]     ALIGNED(32);
++static ioctlv vecs[3] ALIGNED(32);
++static u8  devname[32] ALIGNED(32);
++
++#define RX_CAP 4352                /* the largest reply: a 4 KB chunk + its length */
++static u8  rx_buf[RX_CAP] ALIGNED(32);
++static u32 rx_len;
++static u8  tx_buf[1408] ALIGNED(32);
++
++/* Replies still to come, oldest first (they arrive in the order asked). */
++enum { WANT_DROP, WANT_POST, WANT_XFER };
++#define WANT_MAX 16
++static u8  want[WANT_MAX];
++static u32 want_n;
++
++static bool post_open, post_ready;
++static s32  post_res;
++static u8  *post_rx;
++static u32  post_cap;
++
++/* ---- sockets ------------------------------------------------------------- */
++static s32 open_dev(const char *name, u32 len)
++{
++	memset(devname, 0, sizeof(devname));
++	memcpy(devname, name, len);
++	return IOS_Open((const char *)devname, 0);
++}
++
++/* A buffer the network service fills: nothing of ours may be written over it later. */
++static void out_ready(void *p, u32 len)
++{
++	sync_after_write_align32(p, len);
++	sync_before_read_align32(p, len);
++}
++
++static s32 call(s32 req, void *in, u32 in_len, void *out, u32 out_len)
++{
++	if (in)  sync_after_write_align32(in, in_len);
++	if (out) out_ready(out, out_len);
++	return IOS_Ioctl(top, req, in, in_len, out, out_len);
++}
++
++static s32 s_socket(u32 type)
++{
++	params[0] = AF_INET_;
++	params[1] = type;
++	params[2] = 0;
++	return call(so_socket, params, 12, NULL, 0);
++}
++
++static void s_close(s32 *s)
++{
++	if (*s >= 0) {
++		params[0] = (u32)*s;
++		(void)call(so_close, params, 4, NULL, 0);
++	}
++	*s = -1;
++}
++
++static s32 s_setopt(s32 s, u32 level, u32 opt, u32 val)
++{
++	memset(params, 0, 40);
++	params[0] = (u32)s;
++	params[1] = level;
++	params[2] = opt;
++	params[3] = 4;
++	params[4] = val;
++	return call(so_setsockopt, params, 40, NULL, 0);
++}
++
++static s32 s_bind(s32 s, u32 port)
++{
++	memset(params, 0, 36);
++	params[0] = (u32)s;
++	params[1] = 1;
++	params[2] = (8u << 24) | (AF_INET_ << 16) | port;
++	return call(so_bind, params, 36, NULL, 0);
++}
++
++static s32 s_poll(u32 n, u32 timeout_ms)
++{
++	params[0] = 0;
++	params[1] = timeout_ms;
++	return call(so_poll, params, 8, polls, n * sizeof(pollsd));
++}
++
++static s32 s_recv(s32 s, u8 *buf, u32 len, bool from)
++{
++	params[0] = (u32)s;
++	params[1] = 0;
++	vecs[0].data = params;
++	vecs[0].len = 8;
++	vecs[1].data = buf;
++	vecs[1].len = len;
++	vecs[2].data = from ? addr : NULL;
++	vecs[2].len = from ? 8 : 0;
++	if (from) {
++		memset(addr, 0, 8);
++		addr[0] = 8;
++		out_ready(addr, 8);
++	}
++	sync_after_write_align32(params, 8);
++	out_ready(buf, len);
++	return IOS_Ioctlv(top, so_recvfrom, 1, 2, vecs);
++}
++
++static s32 s_send(s32 s, const u8 *buf, u32 len, bool to)
++{
++	memset(params, 0, 40);
++	params[0] = (u32)s;
++	params[2] = to ? 1 : 0;
++	if (to) memcpy(&params[3], addr, 8);
++	vecs[0].data = (void *)buf;
++	vecs[0].len = len;
++	vecs[1].data = params;
++	vecs[1].len = 40;
++	sync_after_write_align32((void *)buf, len);
++	sync_after_write_align32(params, 40);
++	return IOS_Ioctlv(top, so_sendto, 2, 0, vecs);
++}
++
++/* ---- connection ---------------------------------------------------------- */
++#if RA_ALONE
++static void alone_close(void);
++#endif
++
++static void drop_client(void)
++{
++	s_close(&csock);
++	ready = false;
++	rx_len = 0;
++	want_n = 0;
++	if (post_open && !post_ready) {
++		post_ready = true;
++		post_res = RA_USBL_EDEAD;
++	}
++}
++
++static s32 dead(s32 r)
++{
++	if (r == RA_USBL_EDEAD)
++		drop_client();
++	return r;
++}
++
++static s32 make_listener(void)
++{
++	lsock = s_socket(TYPE_STREAM);
++	if (lsock < 0)
++		return -1;
++	(void)s_setopt(lsock, 0xFFFF, 0x0004, 1);    /* SO_REUSEADDR */
++	if (s_bind(lsock, RA_NET_TCP_PORT) < 0) {
++		s_close(&lsock);
++		return -1;
++	}
++	params[0] = (u32)lsock;
++	params[1] = 4;                     /* (one stuck half-open connection must not block the next) */
++	if (call(so_listen, params, 8, NULL, 0) < 0) {
++		s_close(&lsock);
++		return -1;
++	}
++	usock = s_socket(TYPE_DGRAM);
++	if (usock >= 0 && s_bind(usock, RA_NET_UDP_PORT) < 0)
++		s_close(&usock);
++	return 0;
++}
++
++static void note(u32 step, s32 value);
++static s32 start_once(void);
++
++/* "WIIRA?" -> "WIIRA!" version ip[4] tcpport[2] gameid[6] */
++static void answer_search(void)
++{
++	s32 n = s_recv(usock, io, sizeof(io), true);
++	if (n < 6 || memcmp(io, "WIIRA?", 6) != 0)
++		return;
++	memcpy(io, "WIIRA!", 6);
++	io[6] = NET_VERSION;
++	memcpy(io + 7, &my_ip, 4);
++	io[11] = (u8)(RA_NET_TCP_PORT >> 8);
++	io[12] = (u8)(RA_NET_TCP_PORT & 0xFF);
++	memcpy(io + 13, game_id, 6);
++	(void)s_send(usock, io, 19, true);
++	note(RA_ND_FOUND, (s32)++found);
++	if (!found_wait) {
++		found_wait = true;
++		found_at = read32(HW_TIMER);
++	}
++}
++
++/* The app found us but its connection doesn't come through: the TCP side of the Wii's
++ * network can be dead while searches still work. New sockets cure that; if they don't,
++ * start the network from the beginning. */
++static void unstick(void)
++{
++	if (!found_wait || TimerDiffTicks(found_at) < FOUND_TICKS)
++		return;
++	found_wait = false;
++	s_close(&lsock);
++	s_close(&usock);
++	note(RA_ND_REBUILT, (s32)++rebuilt);
++	if (rebuilt % 3 == 0 && top >= 0) {
++		IOS_Close(top);
++		top = -1;
++		mdelay(500);
++		(void)start_once();
++	}
++}
++
++/* Answer searches and take a new connection. true: one came in (the newest wins). */
++static bool look(u32 timeout_ms)
++{
++	u32 n = 1;
++	s32 c;
++
++	unstick();
++	if (lsock < 0 && make_listener() < 0)
++		return false;
++	polls[0].socket = lsock;
++	polls[0].events = POLL_IN;
++	polls[0].revents = 0;
++	if (usock >= 0) {
++		polls[1].socket = usock;
++		polls[1].events = POLL_IN;
++		polls[1].revents = 0;
++		n = 2;
++	}
++	if (s_poll(n, timeout_ms) < 0) {
++		mdelay(20);
++		return false;
++	}
++	if (n == 2 && (polls[1].revents & POLL_IN))
++		answer_search();
++	if (polls[0].revents & (POLL_BAD | POLL_HUP)) {
++		s_close(&lsock);           /* made again next time */
++		s_close(&usock);
++		return false;
++	}
++	if (!(polls[0].revents & POLL_IN))
++		return false;
++	params[0] = (u32)lsock;
++	memset(addr, 0, 8);
++	addr[0] = 8;
++	c = call(so_accept, params, 4, addr, 8);
++	if (c < 0) {
++		note(RA_ND_ACCEPT, c);
++		mdelay(20);
++		return false;
++	}
++	drop_client();
++	csock = c;
++	found_wait = false;
++	/* Small messages go out at once instead of waiting for the PC's acknowledgement. */
++	if (s_setopt(c, 6, 1, 1) < 0)
++		(void)s_setopt(c, 6, 0x2001, 1);
++	return true;
++}
++
++/* ---- messages ------------------------------------------------------------ */
++static s32 send_all(const u8 *buf, u32 len)
++{
++	u32 off = 0, tries = 0;
++	while (off < len) {
++		u32 n = len - off;
++		s32 r;
++		if (n > 1400) n = 1400;
++		r = s_send(csock, buf + off, n, false);
++		if (r > 0) {
++			off += (u32)r;
++			tries = 0;
++		} else if (r == E_AGAIN && ++tries < 100) {
++			mdelay(2);
++		} else {
++			return RA_USBL_EDEAD;
++		}
++	}
++	return 0;
++}
++
++static s32 send_msg(const void *data, u32 len)
++{
++	u32 first = len < 1398 ? len : 1398;   /* length + data in one segment when it fits */
++	s32 r;
++	tx_buf[0] = (u8)(len >> 8);
++	tx_buf[1] = (u8)len;
++	memcpy(tx_buf + 2, data, first);
++	r = send_all(tx_buf, first + 2);
++	if (r < 0)
++		return r;
++	while (first < len) {                  /* (from an aligned buffer, a segment at a time) */
++		u32 n = len - first < 1400 ? len - first : 1400;
++		memcpy(tx_buf, (const u8 *)data + first, n);
++		r = send_all(tx_buf, n);
++		if (r < 0)
++			return r;
++		first += n;
++	}
++	return 0;
++}
++
++/* Read until a whole message is there, at most timeout_ms. Its length, or < 0. */
++static s32 recv_msg(u32 timeout_ms)
++{
++	bool waited = false;
++	for (;;) {
++		s32 r;
++		if (rx_len >= 2) {
++			u32 n = ((u32)rx_buf[0] << 8) | rx_buf[1];
++			if (n + 2 > RX_CAP)
++				return RA_USBL_EDEAD;      /* not our app */
++			if (rx_len >= n + 2)
++				return (s32)n;
++		}
++		polls[0].socket = csock;
++		polls[0].events = POLL_IN;
++		polls[0].revents = 0;
++		r = s_poll(1, waited ? 0 : timeout_ms);
++		if (r < 0 || (polls[0].revents & POLL_BAD))
++			return RA_USBL_EDEAD;
++		if (!(polls[0].revents & (POLL_IN | POLL_HUP))) {
++			if (waited || !timeout_ms)
++				return RA_USBL_ETIMEOUT;
++			waited = true;
++			continue;
++		}
++		r = s_recv(csock, rx_buf + rx_len, RX_CAP - rx_len, false);
++		if (r <= 0)
++			return RA_USBL_EDEAD;          /* 0: the app closed the connection */
++		rx_len += (u32)r;
++	}
++}
++
++static void pop_msg(u32 n)
++{
++	u32 i, total = n + 2;
++	for (i = 0; i + total < rx_len; i++)
++		rx_buf[i] = rx_buf[i + total];
++	rx_len -= total;
++}
++
++/* Take replies until none older than a WANT_XFER is left (stop at it: its
++ * length is returned, the message stays) or, with until_post, until the posted
++ * request's reply is in. 0 = done, < 0 = error. */
++static s32 take(u32 timeout_ms, bool until_post)
++{
++	while (want_n) {
++		u32 i, kind = want[0];
++		s32 n;
++		if (until_post && post_ready)
++			return 0;
++		n = recv_msg(timeout_ms);
++		if (n < 0)
++			return n;
++		want_n--;
++		for (i = 0; i < want_n; i++)
++			want[i] = want[i + 1];
++		if (kind == WANT_XFER)
++			return n;
++		if (kind == WANT_POST) {
++			memset(post_rx, 0, post_cap);
++			memcpy(post_rx, rx_buf + 2, (u32)n < post_cap ? (u32)n : post_cap);
++			post_ready = true;
++			post_res = 0;
++		}
++		pop_msg((u32)n);
++	}
++	return 0;
++}
++
++/* Nobody is waiting for the oldest WANT_XFER any more. */
++static void forget_xfer(void)
++{
++	u32 i;
++	for (i = 0; i < want_n; i++)
++		if (want[i] == WANT_XFER)
++			want[i] = WANT_DROP;
++}
++
++static s32 hello(bool starting, u32 timeout_ms)
++{
++	static u8 h[46];
++	u32 waited = 0;
++
++	memcpy(h, "WRA1", 4);
++	memcpy(h + 4, game_id, 6);
++	h[10] = NET_VERSION;
++	h[11] = 0;
++	memcpy(h + 12, hash, 32);
++	h[44] = 'G';
++	h[45] = starting ? 1 : 0;
++	if (send_msg(h, sizeof(h)) < 0)
++		return dead(RA_USBL_EDEAD);
++	for (;;) {
++		s32 n = recv_msg(250);
++		if (n == RA_USBL_ETIMEOUT) {
++			waited += 250;
++			if (waited >= timeout_ms || quit) {
++				drop_client();
++				return RA_USBL_ETIMEOUT;
++			}
++			continue;
++		}
++		if (n < 0)
++			return dead(RA_USBL_EDEAD);
++		if (n >= 4 && memcmp(rx_buf + 2, "RDY", 3) == 0) {
++			pop_msg((u32)n);
++			ready = true;
++			return 0;
++		}
++		if (n >= 4 && memcmp(rx_buf + 2, "NON1", 4) == 0) {
++			drop_client();
++			return RA_NETL_NOTHING;
++		}
++		return dead(RA_USBL_EDEAD);
++	}
++}
++
++/* During play: the app went away. Look for it now and then, without holding things up. */
++static bool relink(void)
++{
++	if (ready)
++		return true;
++	if (!up || quit || TimerDiffTicks(last_try) < RETRY_TICKS)
++		return false;
++	last_try = read32(HW_TIMER);
++	if (!look(0))
++		return false;
++	return hello(false, 5000) == 0;
++}
++
++/* ---- before the game starts ---------------------------------------------- */
++static void note(u32 step, s32 value)
++{
++	write32(RA_NET_DIAG_PHYS + step * 4, (u32)value);
++	sync_after_write((void *)RA_NET_DIAG_PHYS, 0x40);
++}
++
++s32 RA_NetLink_Start(const char *game_id6)
++{
++	s32 r = -1;
++	u32 i;
++
++	memcpy(game_id, game_id6, 6);
++	for (i = 0; i < RA_ND_COUNT; i++)
++		note(i, 0);
++	for (i = 0; i < 2 && !up; i++) {        /* a second try, from the beginning */
++		r = start_once();
++		if (r < 0 && top >= 0) {
++			IOS_Close(top);
++			top = -1;
++			mdelay(1000);
++		}
++	}
++	return up ? 0 : r;
++}
++
++static s32 start_once(void)
++{
++	static const char s_ncd[] = "/dev/net/ncd/manage";
++	static const char s_kd[]  = "/dev/net/kd/request";
++	static const char s_top[] = "/dev/net/ip/top";
++	s32 fd, i;
++	bool own;
++
++	/* The order libogc's net_init uses: link status (wakes the wireless
++	 * interface), KD start-up, socket start-up, then wait for an address. */
++	fd = open_dev(s_ncd, sizeof(s_ncd));
++	note(RA_ND_NCD, fd);
++	if (fd >= 0) {
++		vecs[0].data = io;
++		vecs[0].len = 32;
++		out_ready(io, 32);
++		sync_after_write_align32(vecs, sizeof(vecs));
++		note(RA_ND_LINK, IOS_Ioctlv(fd, 7, 0, 1, vecs));
++		IOS_Close(fd);
++		mdelay(2000);                    /* the interface comes up in the background */
++	}
++	/* KD start-up. sock.c already holds this service open and it refuses a second
++	 * user (-10 on a real Wii), so use that handle, as a game's own networking does. */
++	kd_up = true;
++	fd = SOCKGetNWCFd();
++	own = fd < 0;
++	if (own)
++		fd = open_dev(s_kd, sizeof(s_kd));
++	note(RA_ND_KD, fd);
++	if (fd >= 0) {
++		for (i = 0; i < 100; i++) {
++			s32 r, res = -1;
++			memset(io, 0xFF, 32);
++			out_ready(io, 32);
++			r = IOS_Ioctl(fd, 6, NULL, 0, io, 32);
++			memcpy(&res, io, 4);
++			note(RA_ND_KDRET, r);
++			note(RA_ND_KDRES, res);
++			if (r != 0 || res != -29)    /* -29: busy, ask again */
++				break;
++			if (i == 20) {               /* still busy: put WiiConnect24 to sleep, as the loader does later */
++				out_ready(io, 32);
++				(void)IOS_Ioctl(fd, 1, NULL, 0, io, 32);
++			}
++			mdelay(100);
++		}
++		if (own)
++			IOS_Close(fd);
++	}
++	for (i = 0; i < 25 && top < 0; i++) {
++		top = open_dev(s_top, sizeof(s_top));
++		if (top < 0) mdelay(200);
++	}
++	note(RA_ND_TOP, top);
++	if (top < 0)
++		return -1;
++	note(RA_ND_START, call(so_startinterface, NULL, 0, NULL, 0));
++	for (i = 0; i < 100 && !quit; i++) {     /* up to 25 s for an address */
++		u32 ip = (u32)call(SO_IOCTL_GETHOSTID, NULL, 0, NULL, 0);
++		note(RA_ND_IP, (s32)ip);
++		if (ip && ip < 0xFFFFFF00u) {
++			my_ip = ip;
++			break;
++		}
++		mdelay(250);
++	}
++	if (!my_ip)
++		return -2;
++#if !RA_ALONE
++	for (i = 0; i < 10 && lsock < 0; i++)
++		if (make_listener() < 0) mdelay(200);
++	note(RA_ND_LISTEN, lsock);
++	if (lsock < 0)
++		return -3;
++#endif
++	up = true;
++	return 0;
++}
++
++s32 RA_NetLink_WaitApp(u32 timeout_ms)
++{
++	u32 waited = 0;
++	/* (found but not connected yet: worth a bit longer) */
++	while (waited < timeout_ms + (found ? 15000u : 0u)) {
++		if (look(250))
++			return 0;
++		waited += 250;
++	}
++	return RA_USBL_ETIMEOUT;
++}
++
++s32 RA_NetLink_Hello(const char *md5_hex, u32 timeout_ms)
++{
++	memcpy(hash, md5_hex, 32);
++	if (csock < 0)
++		return RA_USBL_EDEAD;
++	return hello(true, timeout_ms);
++}
++
++s32 RA_NetLink_Join(void)
++{
++	if (!up || quit)
++		return RA_USBL_EDEAD;
++	if (csock < 0 && !look(250))
++		return RA_USBL_ETIMEOUT;
++	return 0;
++}
++
++s32 RA_NetLink_Tell(const void *tx, u32 tx_len)
++{
++	if (!ready || want_n >= WANT_MAX - 2)
++		return RA_USBL_EBUSY;
++	if (send_msg(tx, tx_len) < 0)
++		return dead(RA_USBL_EDEAD);
++	want[want_n++] = WANT_DROP;
++	return 0;
++}
++
++void RA_NetLink_Quit(void)
++{
++	quit = true;
++}
++
++/* As a game does before it returns to the menu. The console is restarted into another
++ * IOS right after this, which must not happen with the network still in use. */
++void RA_NetLink_Stop(void)
++{
++	s32 kd = SOCKGetNWCFd();
++
++	quit = true;
++	drop_client();
++	s_close(&usock);
++	s_close(&lsock);
++#if RA_ALONE
++	alone_close();
++#endif
++	up = false;
++	if (top >= 0)
++		IOS_Close(top);
++	top = -1;
++	if (kd >= 0 && kd_up) {
++		out_ready(io, 32);
++		(void)IOS_Ioctl(kd, 7, NULL, 0, io, 32);   /* undoes the KD start-up (6) */
++	}
++	if (kd_up) {
++		/* Taking the wireless driver for ourselves ends the Wi-Fi connection: the radio
++		 * is quiet when the console restarts (the restart gives the driver back). */
++		static const char s_ncd[] = "/dev/net/ncd/manage";
++		s32 fd = open_dev(s_ncd, sizeof(s_ncd));
++		if (fd >= 0) {
++			vecs[0].data = io;
++			vecs[0].len = 32;
++			out_ready(io, 32);
++			sync_after_write_align32(vecs, sizeof(vecs));
++			(void)IOS_Ioctlv(fd, 1, 0, 1, vecs);
++			IOS_Close(fd);
++		}
++	}
++	kd_up = false;
++}
++
++#if RA_ALONE
++/* ---- connections of our own (ra_alone.h's network thread only) ------------ */
++#define SO_IOCTL_CONNECT        4
++#define SO_IOCTL_GETHOSTBYNAME  17
++#define NET_CHUNK 1360
++
++static u8 hostent[0x460] ALIGNED(32);
++static s32 asock = -1;               /* the one connection; the engine keeps it open between requests */
++
++/* The answer is a C hostent whose pointers are the network service's own addresses; `base`
++ * is where the answer starts there. 0 = that base doesn't fit what the pointers say. */
++static u32 host_try(u32 base)
++{
++	const u8 *h = hostent;
++	u32 list = *(const u32 *)(h + 12) - base, a, ip;
++	if ((list & 3u) || list > sizeof(hostent) - 4u)
++		return 0;
++	a = *(const u32 *)(h + list) - base;
++	if (a > sizeof(hostent) - 4u)
++		return 0;
++	memcpy(&ip, h + a, 4);
++	return ip;
++}
++
++int RA_Net_Resolve(const char *name, unsigned int *ip)
++{
++	u32 n = strlen(name) + 1;
++	if (quit || n > sizeof(tx_buf))
++		return -1;
++	memcpy(tx_buf, name, n);
++	memset(hostent, 0, sizeof(hostent));
++	if (call(SO_IOCTL_GETHOSTBYNAME, tx_buf, n, hostent, sizeof(hostent)) < 0)
++		return -1;
++	*ip = host_try(*(const u32 *)hostent - 0x10u);     /* the name comes right after the 16-byte header */
++	return *ip ? 0 : -1;
++}
++
++int RA_Net_Connect(unsigned int ip, unsigned int port)
++{
++	s32 s, r;
++	if (quit)
++		return -1;
++	s = s_socket(TYPE_STREAM);
++	if (s < 0)
++		return s;
++	if (s_setopt(s, 6, 1, 1) < 0)
++		(void)s_setopt(s, 6, 0x2001, 1);
++	(void)s_setopt(s, 0xFFFF, 0x1002, 65536);   /* SO_RCVBUF: goes on receiving while the game is busy */
++	memset(params, 0, 36);
++	params[0] = (u32)s;
++	params[1] = 1;
++	params[2] = (8u << 24) | (AF_INET_ << 16) | port;
++	params[3] = ip;
++	r = call(SO_IOCTL_CONNECT, params, 36, NULL, 0);
++	if (r < 0) {
++		s_close(&s);
++		return r;
++	}
++	asock = s;
++	return s;
++}
++
++int RA_Net_Recv(int s, void *buf, unsigned int len, unsigned int timeout_ms)
++{
++	u32 waited = 0, step = timeout_ms < 250u ? 5u : 250u;   /* (0 = only a look: is there anything?) */
++	s32 r;
++	for (;;) {
++		if (quit)
++			return -1;
++		polls[0].socket = s;
++		polls[0].events = POLL_IN;
++		polls[0].revents = 0;
++		r = s_poll(1, step);
++		if (r < 0 || (polls[0].revents & POLL_BAD))
++			return -1;
++		if (polls[0].revents & (POLL_IN | POLL_HUP))
++			break;
++		waited += step;
++		if (waited >= timeout_ms)
++			return -2;
++	}
++	r = s_recv(s, rx_buf, len < RX_CAP ? len : RX_CAP, false);
++	if (r > 0)
++		memcpy(buf, rx_buf, (u32)r);
++	return r;
++}
++
++int RA_Net_Send(int s, const void *buf, unsigned int len)
++{
++	u32 tries;
++	if (len > NET_CHUNK)
++		len = NET_CHUNK;
++	memcpy(tx_buf, buf, len);
++	for (tries = 0; tries < 2000 && !quit; tries++) {
++		s32 r = s_send(s, tx_buf, len, false);
++		if (r != E_AGAIN)
++			return r;
++		mdelay(5);
++	}
++	return -1;
++}
++
++void RA_Net_Close(int s) { s32 x = s; asock = -1; s_close(&x); }
++
++static void alone_close(void) { if (asock >= 0) s_close(&asock); }
++#endif
++
++/* ---- ra_usb_link.h ------------------------------------------------------- */
++s32 RA_UsbLink_Init(void)
++{
++	return 0;    /* (RA_NetLink_Start did it) */
++}
++
++s32 RA_UsbLink_Xfer(const void *tx, u32 tx_len, void *rx, u32 rx_len_, u32 skip, u32 timeout_ms)
++{
++	s32 r;
++
++	if (!relink())
++		return RA_USBL_EDEAD;
++	if (timeout_ms < MIN_WAIT_MS)
++		timeout_ms = MIN_WAIT_MS;
++	if (want_n >= WANT_MAX) {
++		r = take(timeout_ms, false);
++		if (r < 0)
++			return r == RA_USBL_ETIMEOUT ? RA_USBL_EBUSY : dead(r);
++	}
++	if (send_msg(tx, tx_len) < 0)
++		return dead(RA_USBL_EDEAD);
++	want[want_n++] = WANT_XFER;
++	r = take(timeout_ms, false);
++	if (r == RA_USBL_ETIMEOUT) {
++		forget_xfer();
++		return r;
++	}
++	if (r < 0)
++		return dead(r);
++	if (rx && rx_len_) {
++		memset(rx, 0, rx_len_);
++		if ((u32)r > skip) {
++			u32 c = (u32)r - skip;
++			memcpy(rx, rx_buf + 2 + skip, c < rx_len_ ? c : rx_len_);
++		}
++	}
++	pop_msg((u32)r);
++	return 0;
++}
++
++s32 RA_UsbLink_Post(void *tx, u32 tx_len, void *rx, u32 rx_cap)
++{
++	if (!relink())
++		return RA_USBL_EDEAD;
++	if (post_open || want_n >= WANT_MAX)
++		return RA_USBL_EBUSY;
++	if (send_msg(tx, tx_len) < 0)
++		return dead(RA_USBL_EDEAD);
++	want[want_n++] = WANT_POST;
++	post_rx = (u8 *)rx;
++	post_cap = rx_cap;
++	post_open = true;
++	post_ready = false;
++	return 0;
++}
++
++s32 RA_UsbLink_Reap(u32 timeout_ms)
++{
++	s32 r;
++
++	if (!post_open)
++		return RA_USBL_EIDLE;
++	if (!post_ready) {
++		r = take(timeout_ms, true);
++		if (r == RA_USBL_ETIMEOUT)
++			return r;                      /* still on its way */
++		if (r < 0)
++			(void)dead(RA_USBL_EDEAD);     /* (closes the post too) */
++	}
++	post_open = false;
++	post_ready = false;
++	return post_res;
++}
++
++u32 RA_UsbLink_Posted(void)
++{
++	return post_open ? 1u : 0u;
++}
++
++#endif /* RA_NET_LINK */
+diff --git a/kernel/ra_net_link.h b/kernel/ra_net_link.h
+new file mode 100644
+index 0000000..dc99449
+--- /dev/null
++++ b/kernel/ra_net_link.h
+@@ -0,0 +1,58 @@
++/*
++ * ra_net_link.h - RetroAchievements console link over Wi-Fi (RA-WiiFi).
++ *
++ * With RA_NET_LINK 1 the five RA_UsbLink_* functions (ra_usb_link.h) are
++ * provided by ra_net_link.c: the same requests and replies, carried over TCP
++ * to the RA-WiiFi app on a PC instead of USB to an adapter.
++ *
++ * GPL version 2, like the rest of Nintendont's kernel.
++ */
++#ifndef _RA_NET_LINK_H_
++#define _RA_NET_LINK_H_
++
++#include "global.h"
++
++#ifndef RA_NET_LINK
++#define RA_NET_LINK  1
++#endif
++
++/* 1: no PC. The achievement engine runs in here (ra_alone.h, ra_engine.h). */
++#ifndef RA_ALONE
++#define RA_ALONE     0
++#endif
++
++/* What each Wi-Fi start-up step answered; the loader shows it when there's no Wi-Fi.
++ * (Tail of the settings page, which the settings themselves don't reach.) */
++#define RA_NET_DIAG_PHYS  0x13004E00
++enum { RA_ND_NCD, RA_ND_LINK, RA_ND_KD, RA_ND_KDRET, RA_ND_KDRES, RA_ND_TOP, RA_ND_START, RA_ND_IP, RA_ND_LISTEN,
++       RA_ND_FOUND, RA_ND_REBUILT, RA_ND_ACCEPT, RA_ND_COUNT };   /* searches answered, listener rebuilds, last accept error */
++
++/* All before the game starts, in this order. 0 = done, < 0 = gave up. */
++s32 RA_NetLink_Start(const char *game_id6);          /* Wi-Fi up (at most ~30 s) */
++s32 RA_NetLink_WaitApp(u32 timeout_ms);              /* the PC app has connected */
++/* Tell the app which game this is; it loads the achievements and answers.
++ * 0 = ready, RA_NETL_NOTHING = none for this game, else < 0. */
++#define RA_NETL_NOTHING  (-310)
++s32 RA_NetLink_Hello(const char *md5_hex, u32 timeout_ms);
++/* The app wasn't there in time: one more look for it, during play (RA thread, before the
++ * network thread runs). 0 = connected: RA_NetLink_Hello is next. */
++s32 RA_NetLink_Join(void);
++
++/* Send a request whose reply nobody needs (log lines): doesn't wait. */
++s32 RA_NetLink_Tell(const void *tx, u32 tx_len);
++
++/* The game is being closed: Quit (any thread) ends waits early, then Stop (the thread that
++ * uses the link) closes the sockets and the Wii's network service. */
++void RA_NetLink_Quit(void);
++void RA_NetLink_Stop(void);
++
++#if RA_ALONE
++/* one thread at a time; < 0 = failed */
++int  RA_Net_Resolve(const char *name, unsigned int *ip);
++int  RA_Net_Connect(unsigned int ip, unsigned int port);
++int  RA_Net_Recv(int s, void *buf, unsigned int len, unsigned int timeout_ms);
++int  RA_Net_Send(int s, const void *buf, unsigned int len);
++void RA_Net_Close(int s);
++#endif
++
++#endif
+diff --git a/kernel/ra_usb_link.c b/kernel/ra_usb_link.c
+index 15bbb2f..f64695e 100644
+--- a/kernel/ra_usb_link.c
++++ b/kernel/ra_usb_link.c
+@@ -30,9 +30,12 @@
+ #include "syscalls.h"
+ #include "usb.h"
+ #include "ra_usb_link.h"
++#include "ra_net_link.h"
+ #include "../common/include/RAUsbProbe.h"
+ 
+-#if RA_USB_LINK
++#if RA_NET_LINK
++/* (ra_net_link.c provides these functions) */
++#elif RA_USB_LINK
+ 
+ #define TOK_XFER  0x7A000000u   /* never a kernel address (ipcmessage pointers) */
+ 
+diff --git a/kernel/ra_usb_probe.c b/kernel/ra_usb_probe.c
+index 319998c..e2b87b9 100644
+--- a/kernel/ra_usb_probe.c
++++ b/kernel/ra_usb_probe.c
+@@ -975,7 +975,7 @@ void RA_USBP_Start(void)
+ 
+ 	if (!usbp_ready)
+ 		return;
+-	if (ConfigGetConfig(NIN_CFG_RA))
++	if (!ConfigGetConfig(NIN_CFG_RA_OFF))
+ 	{
+ 		usbp_log("USBP: RetroAchievements is ON - in-game probe skipped (turn RA off)");
+ 		return;
+diff --git a/kernel/rappc/Makefile b/kernel/rappc/Makefile
+index f2cb0b0..2becba0 100644
+--- a/kernel/rappc/Makefile
++++ b/kernel/rappc/Makefile
+@@ -23,11 +23,12 @@ LDFLAGS := -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
+ .PHONY: all clean
+ all: rappc.h
+ 
+-rappc.elf: rappc.c ra_ppc_entry.S rappc_shared.h ../gc_ra_protocol.h link.ld
++rappc.elf: rappc.c ra_show.c ra_icons.h ra_ppc_entry.S rappc_shared.h ../ra_follow.h ../gc_ra_protocol.h link.ld
+ 	@echo " COMPILE     rappc"
+ 	@$(CC) $(CFLAGS) -c -o rappc.o rappc.c
++	@$(CC) $(CFLAGS) -c -o ra_show.o ra_show.c
+ 	@$(CC) $(CFLAGS) -x assembler-with-cpp -c -o ra_ppc_entry.o ra_ppc_entry.S
+-	@$(CC) $(CFLAGS) $(LDFLAGS) -o $@ rappc.o ra_ppc_entry.o
++	@$(CC) $(CFLAGS) $(LDFLAGS) -o $@ rappc.o ra_show.o ra_ppc_entry.o
+ 
+ rappc.bin: rappc.elf
+ 	@$(OBJCOPY) -O binary -j .image $< $@
+@@ -37,4 +38,4 @@ rappc.h: rappc.bin
+ 	@$(BIN2H) $<
+ 
+ clean:
+-	-$(RM) rappc.o ra_ppc_entry.o rappc.elf rappc.bin rappc.h
++	-$(RM) rappc.o ra_show.o ra_ppc_entry.o rappc.elf rappc.bin rappc.h
+diff --git a/kernel/rappc/ra_icons.h b/kernel/rappc/ra_icons.h
+new file mode 100644
+index 0000000..649579c
+--- /dev/null
++++ b/kernel/rappc/ra_icons.h
+@@ -0,0 +1,75 @@
++/* RA-WiiFi's icons (trophy, check mark, glimmer, loading dots) and its unlock chime.
++ * SPDX-License-Identifier: GPL-2.0-only   (our own drawings and notes) */
++static const u8 ico_size[] = {
++	8, 7, 6, 5, 4, 3, 3, 2,
++};
++static const u16 ico_at[] = {
++	0, 172, 338, 390,
++};
++static const u32 ico_pal[] = {
++	0x00000000, 0x1E801E80, 0xDE5DDE89, 0xC432C49D, 0xAA31AAAA, 0x874387B4,
++	0x46754692, 0x626D6297, 0xB163B15F, 0x87648750, 0x606E6057, 0xEB80EB80,
++	0xCF82CF80, 0x9A849A7F,
++};
++static const s8 ico_dot[] = {
++	46, 12, 70, 22, 80, 46, 70, 70,
++	46, 80, 22, 70, 12, 46, 22, 22,
++};
++static const u8 ico_art[] = {
++	0x40, 0xD1, 0x80, 0x01, 0xD3, 0x01, 0x50, 0x21, 0xD5, 0x21, 0x20, 0x01, 0x33, 0x04, 0x12, 0x03,
++	0x44, 0x65, 0x01, 0x10, 0x01, 0x03, 0x21, 0x04, 0x12, 0x03, 0x44, 0x25, 0x21, 0x05, 0x01, 0x10,
++	0x01, 0x03, 0x01, 0x00, 0x01, 0x04, 0x12, 0x03, 0x44, 0x25, 0x01, 0x00, 0x01, 0x05, 0x01, 0x10,
++	0x01, 0x03, 0x01, 0x00, 0x01, 0x04, 0x12, 0x03, 0x44, 0x25, 0x01, 0x00, 0x01, 0x05, 0x01, 0x10,
++	0x01, 0x13, 0x11, 0x04, 0x12, 0x03, 0x44, 0x25, 0x11, 0x15, 0x01, 0x20, 0x01, 0x13, 0x01, 0x04,
++	0x02, 0x13, 0x44, 0x25, 0x01, 0x15, 0x01, 0x40, 0x01, 0x13, 0x14, 0x13, 0x34, 0x55, 0x01, 0x60,
++	0x21, 0x64, 0x25, 0x21, 0xA0, 0x01, 0x44, 0x25, 0x01, 0xE0, 0x01, 0x34, 0x15, 0x01, 0xF0, 0x00,
++	0x01, 0x14, 0x15, 0x01, 0xF0, 0x20, 0x01, 0x04, 0x05, 0x01, 0xF0, 0x30, 0x01, 0x04, 0x05, 0x01,
++	0xF0, 0x20, 0x01, 0x14, 0x15, 0x01, 0xF0, 0x00, 0x01, 0x03, 0x24, 0x15, 0x01, 0xE0, 0x01, 0x07,
++	0x66, 0x01, 0xD0, 0x01, 0x07, 0x06, 0x13, 0x14, 0x16, 0x01, 0xD0, 0x01, 0x07, 0x06, 0x03, 0x14,
++	0x05, 0x16, 0x01, 0xC0, 0x01, 0x07, 0x86, 0x01, 0xC0, 0x91, 0xF0, 0xE0, 0xF0, 0xF0, 0xD0, 0x01,
++	0xF0, 0x50, 0x01, 0x08, 0x01, 0xF0, 0x30, 0x01, 0x08, 0x09, 0x01, 0xF0, 0x20, 0x01, 0x08, 0x19,
++	0x01, 0xF0, 0x10, 0x01, 0x08, 0x19, 0x0A, 0x01, 0xF0, 0x00, 0x01, 0x08, 0x19, 0x1A, 0x01, 0xF0,
++	0x01, 0x08, 0x19, 0x1A, 0x01, 0x10, 0x01, 0xC0, 0x01, 0x08, 0x19, 0x1A, 0x01, 0x10, 0x01, 0x08,
++	0x01, 0xA0, 0x01, 0x08, 0x19, 0x1A, 0x01, 0x20, 0x01, 0x18, 0x01, 0x80, 0x01, 0x08, 0x19, 0x1A,
++	0x01, 0x30, 0x01, 0x09, 0x18, 0x01, 0x60, 0x01, 0x08, 0x19, 0x1A, 0x01, 0x40, 0x01, 0x19, 0x18,
++	0x01, 0x40, 0x01, 0x08, 0x19, 0x1A, 0x01, 0x50, 0x01, 0x0A, 0x19, 0x18, 0x01, 0x20, 0x01, 0x08,
++	0x19, 0x1A, 0x01, 0x70, 0x01, 0x0A, 0x19, 0x18, 0x01, 0x00, 0x01, 0x08, 0x19, 0x1A, 0x01, 0x90,
++	0x01, 0x0A, 0x19, 0x18, 0x01, 0x08, 0x19, 0x1A, 0x01, 0xB0, 0x01, 0x0A, 0x19, 0x18, 0x19, 0x1A,
++	0x01, 0xD0, 0x01, 0x0A, 0x19, 0x08, 0x09, 0x1A, 0x01, 0xF0, 0x01, 0x0A, 0x19, 0x1A, 0x01, 0xF0,
++	0x10, 0x01, 0x0A, 0x09, 0x0A, 0x01, 0xF0, 0x30, 0x01, 0x0A, 0x01, 0xF0, 0x50, 0x01, 0xF0, 0xF0,
++	0xF0, 0xE0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xA0, 0x11, 0xF0, 0x00, 0x01, 0x20, 0x01, 0x0C,
++	0x0D, 0x01, 0x20, 0x01, 0xA0, 0x01, 0x0C, 0x01, 0x10, 0x01, 0x0C, 0x0D, 0x01, 0x10, 0x01, 0x0C,
++	0x01, 0xA0, 0x01, 0x0C, 0x01, 0x00, 0x01, 0x0C, 0x0D, 0x01, 0x00, 0x01, 0x0C, 0x01, 0xC0, 0x01,
++	0x20, 0x11, 0x20, 0x01, 0xF0, 0xE0, 0xA0, 0x11, 0xF0, 0x01, 0x30, 0x01, 0x0C, 0x0D, 0x01, 0x30,
++	0x01, 0x80, 0x01, 0x0C, 0x01, 0x20, 0x01, 0x0C, 0x0D, 0x01, 0x20, 0x01, 0x0C, 0x01, 0x80, 0x01,
++	0x0C, 0x01, 0x10, 0x01, 0x0C, 0x0D, 0x01, 0x10, 0x01, 0x0C, 0x01, 0x90, 0x01, 0x0C, 0x01, 0x10,
++	0x01, 0x0C, 0x0D, 0x01, 0x10, 0x01, 0x0C, 0x01, 0x50, 0x01, 0x20, 0x01, 0x0C, 0x01, 0x10, 0x01,
++	0x0C, 0x0D, 0x01, 0x10, 0x01, 0x0C, 0x01, 0x20, 0x01, 0x00, 0x01, 0x0C, 0x01, 0x20, 0x01, 0x0C,
++	0x01, 0x00, 0x01, 0x0C, 0x0D, 0x01, 0x00, 0x01, 0x0C, 0x01, 0x20, 0x01, 0x0C, 0x01, 0x00, 0x01,
++	0x0C, 0x01, 0x20, 0x01, 0x20, 0x11, 0x20, 0x01, 0x20, 0x01, 0x0C, 0x01, 0x20, 0x01, 0xF0, 0x10,
++	0x01, 0xF0, 0x90,
++};
++/* a decaying sine: y[n] = k y[n-1] - r2 y[n-2]; k, r2 << 29; first: y[1]; from, to: samples */
++struct note { s32 k, r2, first; u32 from, to; };
++static const struct note chime[2][8] = {   /* 32 kHz, 48 kHz */
++	{
++		{ 1050989504, 536703166, 5431429, 0, 3840 },
++		{ 984001516, 536501940, 3721321, 0, 3840 },
++		{ 1037797793, 536703166, 6814804, 2720, 6560 },
++		{ 932678532, 536501940, 4610528, 2720, 6560 },
++		{ 1023093905, 536703166, 8066750, 5440, 9280 },
++		{ 876236338, 536501940, 5380204, 5440, 9280 },
++		{ 984186033, 536703166, 10634339, 8160, 31200 },
++		{ 730770176, 536501940, 6822952, 8160, 31200 },
++	},
++	{
++		{ 1063572225, 536759076, 3635355, 0, 5760 },
++		{ 1033458207, 536624903, 2520594, 0, 5760 },
++		{ 1057679131, 536759076, 4571814, 4080, 9840 },
++		{ 1010174262, 536624903, 3152330, 4080, 9840 },
++		{ 1051094398, 536759076, 5425742, 8160, 13920 },
++		{ 984310646, 536624903, 3717834, 8160, 13920 },
++		{ 1033587398, 536759076, 7202598, 12240, 46800 },
++		{ 916331989, 536624903, 4853170, 12240, 46800 },
++	},
++};
+diff --git a/kernel/rappc/ra_ppc_entry.S b/kernel/rappc/ra_ppc_entry.S
+index 7c2dbcf..d75187e 100644
+--- a/kernel/rappc/ra_ppc_entry.S
++++ b/kernel/rappc/ra_ppc_entry.S
+@@ -74,3 +74,71 @@ ra_ppc_entry:
+ 	lwz	0, 8(1)			# the stub-saved r0
+ 	addi	1, 1, 16		# pop the stub frame
+ 	blr
++
++# ra_ppc_ai — RA-WiiFi: the game's AIInitDMA starts with a jump to here (its first four
++# instructions, none of which looks at its own address, were moved to ra_ppc_ai_tramp).
++# r3, r4 = its arguments, LR = its caller; r0, r5-r12 and ctr are free at that point, but
++# they are kept anyway, except r0, r11, r12 and ctr.
++	.globl	ra_ppc_ai
++ra_ppc_ai:
++	mfmsr	11
++	rlwinm	12, 11, 0, 17, 15	# interrupts off
++	mtmsr	12
++	isync
++	lis	12, (ra_ppc_stack + 4096 - 96)@ha
++	addi	12, 12, (ra_ppc_stack + 4096 - 96)@l
++	stw	1, 0(12)
++	mr	1, 12
++	stw	3,  8(1)
++	stw	4,  12(1)
++	stw	5,  16(1)
++	stw	6,  20(1)
++	stw	7,  24(1)
++	stw	8,  28(1)
++	stw	9,  32(1)
++	stw	10, 36(1)
++	stw	11, 40(1)
++	mflr	0
++	stw	0,  44(1)
++	mfcr	0
++	stw	0,  48(1)
++	mfxer	0
++	stw	0,  52(1)
++
++	bl	ra_ppc_ai_main
++	mr	10, 3			# not 0: done, back to the game's caller
++
++	lis	12, ra_ppc_ai_tramp@ha	# the kernel may have written it since it last ran
++	addi	12, 12, ra_ppc_ai_tramp@l
++	icbi	0, 12
++	sync
++	isync
++	cmpwi	10, 0
++	beq	1f
++	lwz	12, 44(1)
++1:	mtctr	12
++	lwz	0,  52(1)
++	mtxer	0
++	lwz	0,  48(1)
++	mtcrf	0xFF, 0
++	lwz	0,  44(1)
++	mtlr	0
++	lwz	11, 40(1)
++	lwz	10, 36(1)
++	lwz	9,  32(1)
++	lwz	8,  28(1)
++	lwz	7,  24(1)
++	lwz	6,  20(1)
++	lwz	5,  16(1)
++	lwz	4,  12(1)
++	lwz	3,  8(1)
++	lwz	1,  0(1)
++	mtmsr	11
++	isync
++	bctr
++
++	.section .data
++	.balign	32
++	.globl	ra_ppc_ai_tramp
++ra_ppc_ai_tramp:
++	.space	32			# four moved instructions, then lis, ori, mtctr, bctr back
+diff --git a/kernel/rappc/ra_show.c b/kernel/rappc/ra_show.c
+new file mode 100644
+index 0000000..22f590f
+--- /dev/null
++++ b/kernel/rappc/ra_show.c
+@@ -0,0 +1,230 @@
++/*
++ * ra_show.c — RA-WiiFi: icons in the bottom right corner of the picture, and a chime.
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * ra_show_frame() runs at the end of the game's retrace handler: the video interface has just
++ * been given the picture for the next refresh, and the TV hasn't reached its bottom yet. The icon
++ * is drawn into THAT picture on every refresh, so it's there whatever the game drew. Time is
++ * counted in refreshes (60 or 50 a second).
++ *
++ * ra_ppc_ai_main() runs where the game hands its next piece of sound to the hardware
++ * (AIInitDMA), and plays the chime along with the game's sound.
++ *
++ * Both with interrupts off, no floating point, on the agent's stack.
++ */
++#include "rappc_shared.h"
++
++typedef unsigned int u32;
++typedef int s32;
++typedef unsigned short u16;
++typedef short s16;
++typedef unsigned char u8;
++typedef signed char s8;
++#include "ra_icons.h"
++
++#define N       24              /* icon size in art pixels, each 2x2 on the screen */
++#define RAYS    10              /* rows of glimmer above the trophy */
++#define MARGIN  28              /* kept free below and to the right: TVs crop the edges */
++#define SHOW    300u            /* refreshes: check mark and trophy */
++#define LOADS   10800u          /* the dots stop by themselves */
++#define PRIV    __attribute__((section(".data")))
++
++static u32 cur PRIV = 0, icon PRIV = 0, age PRIV = 0;
++static u32 playing PRIV = 0, pos PRIV = 0;      /* the chime, and how many samples of it are out */
++static s32 y1[8] PRIV = {0}, y2[8] PRIV = {0};
++static u32 when PRIV = 0;                       /* the last AIInitDMA */
++static u32 piece PRIV = 0, piece_bytes PRIV = 0;        /* what the game handed over last */
++static u32 done_at PRIV = 0, done_bytes PRIV = 0, piece_ok PRIV = 0;    /* the one before: finished */
++static u32 late PRIV = 0, flip PRIV = 0;        /* the hardware is playing our copies */
++static u8 copy[2][8192] __attribute__((aligned(32)));
++
++static u32 picture(u32 v)       /* address in a VI base register */
++{
++	return (v & 0x10000000u) ? (v & 0xFFFFFFu) << 5 : v & 0xFFFFFFu;
++}
++
++static u32 dots(s32 x, s32 y, u32 head)
++{
++	u32 i;
++	for (i = 0; i < 8; i++) {
++		s32 dx = x * 4 - ico_dot[i * 2], dy = y * 4 - ico_dot[i * 2 + 1];
++		u32 behind = (head - i) & 7;
++		if (((dx * dx + dy * dy) >> 3) <= ico_size[behind])
++			return 0x50805080u + behind * 0x13001300u;
++	}
++	return 0;
++}
++
++void ra_show_frame(u32 cmd, volatile u32 *drawn)
++{
++	u32 hsw, std, wpl, height, line, xfb, b, t, rows, run = 0, col = 0;
++	const u8 *src = 0;
++	s32 x, y;
++
++	if (cmd != cur) {
++		cur = cmd;
++		icon = cmd & 255;
++		age = 0;
++		if (icon == RAPPC_SHOW_TROPHY) {
++			playing = 1;
++			pos = 0;
++		}
++	}
++	t = age++;
++	if (t >= (icon == RAPPC_SHOW_LOADING ? LOADS : SHOW))
++		icon = RAPPC_SHOW_NONE;
++	if (icon == RAPPC_SHOW_NONE || icon > RAPPC_SHOW_TROPHY)
++		return;
++
++	hsw = *(volatile u16 *)0xCC002048u;        /* picture layout, in 16-pixel units */
++	std = hsw & 255;
++	wpl = (hsw >> 8) & 127;
++	height = (*(volatile u16 *)0xCC002000u >> 4) & 0x3FF;
++	xfb = picture(*(volatile u32 *)0xCC00201Cu);
++	if (std >= 2 * wpl) {                      /* interlaced: each field skips every other line */
++		std >>= 1;
++		height <<= 1;
++		b = picture(*(volatile u32 *)0xCC002024u);
++		if (b < xfb)
++			xfb = b;
++	}
++	line = std * 32;
++	rows = height >= 400 ? 2 : 1;              /* (a 240-line picture: each line is shown twice) */
++	if (line < 1024 || line > 1440 || wpl * 32 > line || height < 200 || height > 580 || (xfb & 31) ||
++	    xfb < 0x4000u || xfb + height * line > 0x01800000u)
++		return;
++
++	xfb = (xfb | 0xC0000000u) + (height - (MARGIN / 2 + N + RAYS) * rows) * line + (wpl * 16 - MARGIN - 2 * N) * 2;
++	t = t * 2 / 15;                            /* the dots move on 8 times a second */
++	if (icon == RAPPC_SHOW_TROPHY && (t & 7) < 6)
++		src = ico_art + ico_at[(t & 7) != 0 && (t & 7) != 5 ? 3 : 2];
++	for (y = -RAYS; y < N; y++, xfb += rows * line) {
++		if (y < 0 && !src)
++			continue;
++		if (y == 0) {
++			src = ico_art + ico_at[icon != RAPPC_SHOW_TROPHY];
++			run = 0;
++		}
++		for (x = 0; x < N; x++) {
++			u32 c;
++			if (icon == RAPPC_SHOW_LOADING) {
++				c = dots(x, y, t);
++			} else {
++				if (!run--) {
++					col = *src++;
++					run = col >> 4;
++				}
++				c = ico_pal[col & 15];
++			}
++			if (c) {
++				((volatile u32 *)xfb)[x] = c;
++				if (rows == 2)
++					((volatile u32 *)(xfb + line))[x] = c;
++			}
++		}
++	}
++	*drawn = *drawn + 1;
++}
++
++/* the next samples of the chime */
++static s32 chime_next(const struct note *n)
++{
++	s32 s = 0;
++	u32 j;
++	for (j = 0; j < 8; j++) {
++		s32 p = y1[j], q = y2[j];
++		if (pos == n[j].from) {
++			p = n[j].first;
++			q = 0;
++		} else if (pos < n[j].from) {
++			p = q = 0;
++		} else if (pos >= n[j].to) {               /* the end: fade in a few ms */
++			p -= p >> 7;
++			q -= q >> 7;
++		}
++		s += q >> 12;
++		y1[j] = (s32)(((long long)n[j].k * p - (long long)n[j].r2 * q) >> 29);
++		y2[j] = p;
++	}
++	pos++;
++	return s;
++}
++
++static s32 clip(s32 v)
++{
++	return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
++}
++
++/* AIInitDMA(addr, bytes). 1 = done here, don't run the game's own. The hardware asks for the
++ * next piece when it starts on the one it was given last; that one is finished now (many games
++ * fill a piece only after handing it over). While there's a chime to play, the hardware gets a
++ * copy of that finished piece, with the chime in it: the game's sound is one piece late, 5 ms. */
++int ra_ppc_ai_main(u32 addr, u32 bytes)
++{
++	volatile u16 *dsp = (volatile u16 *)0xCC005000u;
++	/* bit 6: 32 kHz */
++	u32 rate = (*(volatile u32 *)0xCC006C00u >> 6 & 1) ? 0 : 1, now, soon, n, i, a, peak = 0;
++	const volatile s16 *in;
++	volatile s16 *out;
++
++	__asm__ volatile("mftb %0" : "=r"(now));
++	/* Some games have two sound libraries that both hand over a piece each time (Mario Golf:
++	 * 0.2 ms apart). The last one counts. */
++	soon = now - when < bytes / 4 * (rate ? 422 : 633);
++	when = now;
++	a = piece & 0x1FFFFFFFu;
++	n = piece_bytes;
++	if (!soon) {
++		piece_ok = n >= 32 && n <= sizeof(copy[0]) && !(a & 31) && a >= 0x3000u && a + n <= 0x01800000u;
++		done_at = a;
++		done_bytes = n;
++	}
++	piece = addr;
++	piece_bytes = bytes;
++	if (soon && !late)
++		return 0;                                  /* (starts with the next one) */
++	if (!soon) {
++		if (!piece_ok || (!late && !playing)) {
++			if (late)
++				dsp[24] = 0;               /* our address had more bits than the game clears */
++			late = 0;
++			return 0;
++		}
++		in = (const volatile s16 *)(done_at | 0xC0000000u);
++		flip ^= 1;
++		out = (volatile s16 *)((u32)copy[flip] | RAPPC_UNCACHED);
++		n = done_bytes / 4;
++		if (!late) {
++			/* this piece is being played as it is: go over it backwards, turning into
++			 * forwards, so that both ends fit */
++			u32 step = 32768u / n, w = 0;
++			for (i = 0; i < n; i++, w += step) {
++				u32 b = n - 1 - i;
++				out[i * 2]     = (s16)((in[b * 2]     * (s32)(32768 - w) + in[i * 2]     * (s32)w) >> 15);
++				out[i * 2 + 1] = (s16)((in[b * 2 + 1] * (s32)(32768 - w) + in[i * 2 + 1] * (s32)w) >> 15);
++			}
++			late = 1;
++		} else {
++			const struct note *c = chime[rate];
++			for (i = 0; i < n; i++) {
++				s32 s = playing ? chime_next(c) : 0, l = in[i * 2], r = in[i * 2 + 1];
++				if ((u32)(l + 400) > 800u || (u32)(r + 400) > 800u)
++					peak = 1;
++				out[i * 2]     = (s16)clip(l + s);
++				out[i * 2 + 1] = (s16)clip(r + s);
++			}
++			if (playing && pos >= c[7].to + 2400)
++				playing = 0;
++			else if (!playing && !peak) {      /* a quiet moment: back to normal, unheard */
++				late = 0;
++				dsp[24] = 0;
++				return 0;
++			}
++		}
++	}
++	a = (u32)copy[flip] & 0x1FFFFFFFu;
++	dsp[24] = (u16)(a >> 16);
++	dsp[25] = (u16)a;
++	dsp[27] = (u16)((dsp[27] & 0x8000u) | done_bytes >> 5);
++	return 1;
++}
+diff --git a/kernel/rappc/rappc.c b/kernel/rappc/rappc.c
+index 78ba9f8..af466c9 100644
+--- a/kernel/rappc/rappc.c
++++ b/kernel/rappc/rappc.c
+@@ -18,6 +18,13 @@ typedef unsigned int   u32;
+ typedef unsigned short u16;
+ typedef unsigned char  u8;
+ 
++typedef u32 raf_u32;
++typedef u16 raf_u16;
++typedef u8  raf_u8;
++static inline u8 rd8(u32 addr);
++#define RAF_BYTE(a) rd8(a)
++#include "../ra_follow.h"
++
+ typedef struct __attribute__((packed)) {
+ 	u32 operand;
+ 	u16 parent;
+@@ -32,10 +39,11 @@ typedef struct __attribute__((packed)) {
+  * covers exactly them (zeroed by the Starlet before the first enable) */
+ typedef struct {
+ 	rappc_ctl_t ctl;                               /* 64 */
+-	rappc_pst_t pst;                               /* 32 */
++	rappc_pst_t pst;                               /* 64 */
+ 	u32         flat_tab[RAPPC_MAX_FLAT];
+ 	ra_node_t   node_tab[RAPPC_MAX_NODES];
+ 	u8          slots[RAPPC_NSLOT][RAPPC_SLOT_SIZE];
++	u32         fo_v[RAF_NODES], fo_prev[RAF_NODES], fo_base[RAF_NODES], fo_ok[RAF_NODES / 32u];   /* ours alone */
+ } ra_area_t;
+ ra_area_t ra_ppc_area __attribute__((aligned(32)));
+ u8        ra_ppc_stack[4096] __attribute__((aligned(32)));
+@@ -53,8 +61,14 @@ static u32 my_flat_n    PRIV = 0;
+ static u32 my_chain_gen PRIV = 0xFFFFFFFFu;
+ static u32 my_node_n    PRIV = 0;
+ static u32 first_run    PRIV = 1;
++static u32 my_plan      PRIV = 0;
++static u32 my_list      PRIV = 0;
++static u32 my_anew      PRIV = 0;
+ 
+ extern void ra_ppc_entry(void);
++extern void ra_ppc_ai(void);
++extern u8   ra_ppc_ai_tramp[];
++extern void ra_show_frame(u32 cmd, volatile u32 *drawn);
+ extern u8   ra_ppc_image_end[];
+ 
+ const rappc_head_t ra_ppc_head __attribute__((section(".rahead"), used)) = {
+@@ -65,6 +79,7 @@ const rappc_head_t ra_ppc_head __attribute__((section(".rahead"), used)) = {
+ 	{ (u32)ra_ppc_slots[0], (u32)ra_ppc_slots[1], (u32)ra_ppc_slots[2] },
+ 	RAPPC_SLOT_SIZE,
+ 	(u32)ra_ppc_image_end,
++	(u32)ra_ppc_ai, (u32)ra_ppc_ai_tramp,
+ };
+ 
+ static inline u32 mftb(void)
+@@ -324,6 +339,18 @@ void ra_ppc_main(void)
+ 		s[RAPPC_SL_VALS + i] = rd8(ra_ppc_flat_tab[i]);
+ 	if (nc)
+ 		walk(s, hs, nc);
++	if (c->follow) {                 /* RA-WiiFi: the bytes the pointers lead to beyond the list */
++		static const raf_state st = { ra_ppc_area.fo_v, ra_ppc_area.fo_prev, ra_ppc_area.fo_base, ra_ppc_area.fo_ok };
++		raf_area *fa = (raf_area *)c->follow;
++		u32 *ex = (u32 *)fa->ex[w], anew = c->follow_anew != my_anew || c->follow_plan != my_plan;
++		if (c->follow_plan != my_plan) dcbi_range(fa, sizeof(raf_area) - sizeof(fa->ex) - sizeof(fa->line));
++		if (c->follow_list != my_list || anew) dcbi_range(fa->line, sizeof(fa->line));
++		my_plan = c->follow_plan;
++		my_list = c->follow_list;
++		my_anew = c->follow_anew;
++		ex[0] = raf_walk(fa, &st, (u8 *)(ex + 1), (int)anew);
++		dcbst_range(ex, 4u + (ex[0] & (RAF_CUT - 1u)));
++	}
+ 
+ 	h->seq        = count;
+ 	h->flat_gen   = my_flat_gen;
+@@ -363,4 +390,6 @@ publish:
+ 	 * clock — written LAST, so a new count means its slot is complete */
+ 	*(volatile u32 *)RT_SLOT_UNC = count;
+ 	sync();
++	if (c->magic == RAPPC_MAGIC)
++		ra_show_frame(c->show, &p->drawn);
+ }
+diff --git a/kernel/rappc/rappc_shared.h b/kernel/rappc/rappc_shared.h
+index 1ef5518..a0de30e 100644
+--- a/kernel/rappc/rappc_shared.h
++++ b/kernel/rappc/rappc_shared.h
+@@ -34,7 +34,7 @@
+ #define __RAPPC_SHARED_H__
+ 
+ #define RAPPC_MAGIC        0x52415043u   /* 'RAPC' */
+-#define RAPPC_VERSION      1u
++#define RAPPC_VERSION      3u
+ #define RAPPC_BASE_EA      0x93170000u
+ #define RAPPC_BASE_PHYS    0x13170000u
+ #define RAPPC_AREA_SIZE    0x00050000u
+@@ -57,6 +57,8 @@ typedef struct {
+ 	unsigned int slot[RAPPC_NSLOT];
+ 	unsigned int slot_size;
+ 	unsigned int image_end;   /* EA just past .bss */
++	unsigned int ai;          /* EA of ra_ppc_ai (RA-WiiFi: the chime, see ra_show.c) */
++	unsigned int ai_tramp;    /* EA of its 32 bytes for the moved instructions */
+ } rappc_head_t;
+ 
+ /* CTL — Starlet -> PPC (64 bytes, one 32-byte-aligned block of two lines) */
+@@ -70,10 +72,18 @@ typedef struct {
+ 	unsigned int node_count;
+ 	unsigned int committed;   /* slot the ESP got last = history for the next walk */
+ 	unsigned int rt_count_ea; /* EA of the game's retraceCount (u32) */
+-	unsigned int pad[7];
++	unsigned int show;        /* RA-WiiFi: number << 8 | RAPPC_SHOW_*; a new value starts it */
++	/* RA-WiiFi without a PC: following the pointers (../ra_follow.h) */
++	unsigned int follow;      /* EA of the raf_area, 0 = off */
++	unsigned int follow_plan; /* a new value: the plan changed */
++	unsigned int follow_list; /* a new value: the table of listed bytes grew */
++	unsigned int follow_anew; /* a new value: it was made anew */
++	unsigned int pad[2];
+ } rappc_ctl_t;
+ 
+-/* PST — PPC -> Starlet (32 bytes) */
++enum { RAPPC_SHOW_NONE, RAPPC_SHOW_LOADING, RAPPC_SHOW_READY, RAPPC_SHOW_TROPHY };
++
++/* PST — PPC -> Starlet (64 bytes) */
+ typedef struct {
+ 	unsigned int busy;        /* PPC is walking */
+ 	unsigned int latest;      /* newest complete slot, RAPPC_NO_SLOT = none */
+@@ -83,6 +93,8 @@ typedef struct {
+ 	unsigned int t_max;
+ 	unsigned int t_sum;
+ 	unsigned int skipped;     /* retraces without a walk (disabled / writing / bad CTL) */
++	unsigned int drawn;       /* RA-WiiFi: refreshes an icon was drawn in */
++	unsigned int pad[7];
+ } rappc_pst_t;
+ 
+ /* slot header (32 bytes) */
+diff --git a/kernel/sock.c b/kernel/sock.c
+index 0e176e1..257c289 100644
+--- a/kernel/sock.c
++++ b/kernel/sock.c
+@@ -253,6 +253,21 @@ void SOCKInit()
+ 	//dbgprintf("SOInit %08x\n", &soIf[1]);
+ }
+ 
++void SOCKCloseFds()
++{
++	if(sockFd >= 0)
++		IOS_Close(sockFd);
++	if(nwcFd >= 0)
++		IOS_Close(nwcFd);
++	sockFd = -1;
++	nwcFd = -1;
++}
++
++int SOCKGetNWCFd()
++{
++	return nwcFd;
++}
++
+ void SOCKShutdown()
+ {
+ 	IOS_Close(sockFd);
+diff --git a/kernel/sock.h b/kernel/sock.h
+index 2ca1954..f2dca85 100644
+--- a/kernel/sock.h
++++ b/kernel/sock.h
+@@ -22,6 +22,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ #define _SOCK_H_
+ 
+ void SOCKInit();
++void SOCKCloseFds();	//exit: let go of the network services
++int SOCKGetNWCFd();	//our /dev/net/kd/request: a second open of it is refused
+ void SOCKShutdown();
+ void SOCKUpdateRegisters();
+ void SOCKInterrupt(void);
+diff --git a/loader/Makefile b/loader/Makefile
+index 2748d5c..6738b50 100644
+--- a/loader/Makefile
++++ b/loader/Makefile
+@@ -1,153 +1,154 @@
+-#---------------------------------------------------------------------------------
+-# Clear the implicit built in rules
+-#---------------------------------------------------------------------------------
+-
+-.SUFFIXES:
+-#---------------------------------------------------------------------------------
+-ifeq ($(strip $(DEVKITPPC)),)
+-$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>devkitPPC")
+-endif
+-
+-include $(DEVKITPPC)/wii_rules
+-
+-#---------------------------------------------------------------------------------
+-# TARGET is the name of the output
+-# BUILD is the directory where object files & intermediate files will be placed
+-# SOURCES is a list of directories containing source code
+-# INCLUDES is a list of directories containing extra header files
+-#---------------------------------------------------------------------------------
+-TARGET		:= $(notdir $(CURDIR))
+-BUILD		:= build
+-SOURCES		:= source
+-SOURCES		+= source/unzip
+-DATA		:= data
+-INCLUDES	:= include ../fatfs
+-
+-#---------------------------------------------------------------------------------
+-# options for code generation
+-#---------------------------------------------------------------------------------
+-
+-ASFLAGS := $(MACHDEP) -mregnames -D_LANGUAGE_ASSEMBLY
+-CFLAGS	:= -O3 -g -std=gnu89 -Wno-format-truncation \
+-	   -Wall $(MACHDEP) $(INCLUDE) -DDEBUG -DDEBUG_MODULE_PATCH -DARCH_IS_BIG_ENDIAN
+-CXXFLAGS := $(CFLAGS)
+-
+-# NOTE: Do NOT change to := - needed for proper expansion of $(CURDIR) later.
+-LDFLAGS	= -g $(MACHDEP) -Wl,-Map,$(notdir $@).map,-wrap,wiiuse_register
+-
+-#---------------------------------------------------------------------------------
+-# any extra libraries we wish to link with the project
+-#---------------------------------------------------------------------------------
+-LIBS	:= -lfreetype -lpngu -lpng -lz \
+-	   -lwiiuse -lwiidrc -lwupc -lbte -lfatfs-ppc -logc -ldi -lm
+-
+-#---------------------------------------------------------------------------------
+-# list of directories containing libraries, this must be the top level containing
+-# include and lib
+-#---------------------------------------------------------------------------------
+-LIBDIRS	= $(CURDIR)/extlibs
+-# NOTE: FatFS doesn't use the standard [component]/lib structure,
+-# so we'll add a -L ourselves.
+-LDFLAGS	+= -L$(CURDIR)/../../fatfs
+-
+-#---------------------------------------------------------------------------------
+-# no real need to edit anything past this point unless you need to add additional
+-# rules for different file extensions
+-#---------------------------------------------------------------------------------
+-ifneq ($(BUILD),$(notdir $(CURDIR)))
+-#---------------------------------------------------------------------------------
+-
+-export OUTPUT	:=	$(CURDIR)/$(TARGET)
+-
+-export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
+-					$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+-
+-export DEPSDIR	:=	$(CURDIR)/$(BUILD)
+-
+-#---------------------------------------------------------------------------------
+-# automatically build a list of object files for our project
+-#---------------------------------------------------------------------------------
+-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+-CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+-SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
+-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+-
+-#---------------------------------------------------------------------------------
+-# use CXX for linking C++ projects, CC for standard C
+-#---------------------------------------------------------------------------------
+-ifeq ($(strip $(CPPFILES)),)
+-	export LD	:=	$(CC)
+-else
+-	export LD	:=	$(CXX)
+-endif
+-
+-export OFILES	:=	$(addsuffix .o,$(BINFILES)) \
+-					$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) \
+-					$(sFILES:.s=.o) $(SFILES:.S=.o)
+-
+-#---------------------------------------------------------------------------------
+-# build a list of include paths
+-#---------------------------------------------------------------------------------
+-export INCLUDE	:=	$(foreach dir,$(INCLUDES), -iquote $(CURDIR)/$(dir)) \
+-					$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+-					-I$(CURDIR)/$(BUILD) -I$(CURDIR)/include \
+-					-I$(LIBOGC_INC)
+-
+-#---------------------------------------------------------------------------------
+-# build a list of library paths
+-#---------------------------------------------------------------------------------
+-export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
+-					-L$(LIBOGC_LIB)
+-
+-export OUTPUT	:=	$(CURDIR)/$(TARGET)
+-.PHONY: $(BUILD) clean
+-
+-#---------------------------------------------------------------------------------
+-$(BUILD):
+-	@[ -d $@ ] || mkdir -p $@
+-	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+-	@cp $(OUTPUT).dol ../nintendont/boot.dol
+-
+-#---------------------------------------------------------------------------------
+-clean:
+-	@echo clean ...
+-	-$(RM) -rf $(BUILD) $(OUTPUT).elf $(OUTPUT).dol
+-
+-
+-#---------------------------------------------------------------------------------
+-run:
+-	wiiload $(TARGET).dol
+-
+-#---------------------------------------------------------------------------------
+-else
+-
+-DEPENDS	:=	$(OFILES:.o=.d)
+-
+-#---------------------------------------------------------------------------------
+-# main targets
+-#---------------------------------------------------------------------------------
+-$(OUTPUT).dol: $(OUTPUT).elf
+-$(OUTPUT).elf: $(OFILES)
+-
+-#---------------------------------------------------------------------------------
+-# This rule links in binary data with the .jpg extension
+-#---------------------------------------------------------------------------------
+-%.bin.o	:	%.bin
+-#---------------------------------------------------------------------------------
+-	@echo $(notdir $<)
+-	@$(bin2o)
+-	
+-%.zip.o	:	%.zip
+-#---------------------------------------------------------------------------------
+-	@echo $(notdir $<)
+-	@$(bin2o)
+-	
+-%.png.o	:	%.png
+-#---------------------------------------------------------------------------------
+-	@echo $(notdir $<)
+-	@$(bin2o)
+-	
+--include $(DEPENDS)
+-#---------------------------------------------------------------------------------
+-endif
+-#---------------------------------------------------------------------------------
++#---------------------------------------------------------------------------------
++# Clear the implicit built in rules
++#---------------------------------------------------------------------------------
++
++.SUFFIXES:
++#---------------------------------------------------------------------------------
++ifeq ($(strip $(DEVKITPPC)),)
++$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>devkitPPC")
++endif
++
++include $(DEVKITPPC)/wii_rules
++
++#---------------------------------------------------------------------------------
++# TARGET is the name of the output
++# BUILD is the directory where object files & intermediate files will be placed
++# SOURCES is a list of directories containing source code
++# INCLUDES is a list of directories containing extra header files
++#---------------------------------------------------------------------------------
++TARGET		:= $(notdir $(CURDIR))
++BUILD		:= build
++SOURCES		:= source
++SOURCES		+= source/unzip
++DATA		:= data
++INCLUDES	:= include ../fatfs
++
++#---------------------------------------------------------------------------------
++# options for code generation
++#---------------------------------------------------------------------------------
++
++ASFLAGS := $(MACHDEP) -mregnames -D_LANGUAGE_ASSEMBLY
++CFLAGS	:= -O3 -g -std=gnu89 -Wno-format-truncation \
++	   -Wall $(MACHDEP) $(INCLUDE) -DDEBUG -DDEBUG_MODULE_PATCH -DARCH_IS_BIG_ENDIAN
++CFLAGS	+=	$(RA_FLAGS)
++CXXFLAGS := $(CFLAGS)
++
++# NOTE: Do NOT change to := - needed for proper expansion of $(CURDIR) later.
++LDFLAGS	= -g $(MACHDEP) -Wl,-Map,$(notdir $@).map,-wrap,wiiuse_register
++
++#---------------------------------------------------------------------------------
++# any extra libraries we wish to link with the project
++#---------------------------------------------------------------------------------
++LIBS	:= -lfreetype -lpngu -lpng -lz \
++	   -lwiiuse -lwiidrc -lwupc -lbte -lfatfs-ppc -logc -ldi -lm
++
++#---------------------------------------------------------------------------------
++# list of directories containing libraries, this must be the top level containing
++# include and lib
++#---------------------------------------------------------------------------------
++LIBDIRS	= $(CURDIR)/extlibs
++# NOTE: FatFS doesn't use the standard [component]/lib structure,
++# so we'll add a -L ourselves.
++LDFLAGS	+= -L$(CURDIR)/../../fatfs
++
++#---------------------------------------------------------------------------------
++# no real need to edit anything past this point unless you need to add additional
++# rules for different file extensions
++#---------------------------------------------------------------------------------
++ifneq ($(BUILD),$(notdir $(CURDIR)))
++#---------------------------------------------------------------------------------
++
++export OUTPUT	:=	$(CURDIR)/$(TARGET)
++
++export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
++					$(foreach dir,$(DATA),$(CURDIR)/$(dir))
++
++export DEPSDIR	:=	$(CURDIR)/$(BUILD)
++
++#---------------------------------------------------------------------------------
++# automatically build a list of object files for our project
++#---------------------------------------------------------------------------------
++CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
++CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
++SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
++BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
++
++#---------------------------------------------------------------------------------
++# use CXX for linking C++ projects, CC for standard C
++#---------------------------------------------------------------------------------
++ifeq ($(strip $(CPPFILES)),)
++	export LD	:=	$(CC)
++else
++	export LD	:=	$(CXX)
++endif
++
++export OFILES	:=	$(addsuffix .o,$(BINFILES)) \
++					$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) \
++					$(sFILES:.s=.o) $(SFILES:.S=.o)
++
++#---------------------------------------------------------------------------------
++# build a list of include paths
++#---------------------------------------------------------------------------------
++export INCLUDE	:=	$(foreach dir,$(INCLUDES), -iquote $(CURDIR)/$(dir)) \
++					$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
++					-I$(CURDIR)/$(BUILD) -I$(CURDIR)/include \
++					-I$(LIBOGC_INC)
++
++#---------------------------------------------------------------------------------
++# build a list of library paths
++#---------------------------------------------------------------------------------
++export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
++					-L$(LIBOGC_LIB)
++
++export OUTPUT	:=	$(CURDIR)/$(TARGET)
++.PHONY: $(BUILD) clean
++
++#---------------------------------------------------------------------------------
++$(BUILD):
++	@[ -d $@ ] || mkdir -p $@
++	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
++	@cp $(OUTPUT).dol ../nintendont/boot.dol
++
++#---------------------------------------------------------------------------------
++clean:
++	@echo clean ...
++	-$(RM) -rf $(BUILD) $(OUTPUT).elf $(OUTPUT).dol
++
++
++#---------------------------------------------------------------------------------
++run:
++	wiiload $(TARGET).dol
++
++#---------------------------------------------------------------------------------
++else
++
++DEPENDS	:=	$(OFILES:.o=.d)
++
++#---------------------------------------------------------------------------------
++# main targets
++#---------------------------------------------------------------------------------
++$(OUTPUT).dol: $(OUTPUT).elf
++$(OUTPUT).elf: $(OFILES)
++
++#---------------------------------------------------------------------------------
++# This rule links in binary data with the .jpg extension
++#---------------------------------------------------------------------------------
++%.bin.o	:	%.bin
++#---------------------------------------------------------------------------------
++	@echo $(notdir $<)
++	@$(bin2o)
++	
++%.zip.o	:	%.zip
++#---------------------------------------------------------------------------------
++	@echo $(notdir $<)
++	@$(bin2o)
++	
++%.png.o	:	%.png
++#---------------------------------------------------------------------------------
++	@echo $(notdir $<)
++	@$(bin2o)
++	
++-include $(DEPENDS)
++#---------------------------------------------------------------------------------
++endif
++#---------------------------------------------------------------------------------
+diff --git a/loader/source/main.c b/loader/source/main.c
+index b2f654b..8149782 100644
+--- a/loader/source/main.c
++++ b/loader/source/main.c
+@@ -38,6 +38,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ #include "MemCard.h"
+ #include "Patches.h"
+ #include "kernel_zip.h"
++#if RA_ALONE
++#include "engine_zip.h"
++#endif
+ #include "kernelboot_bin.h"
+ #include "multidol_ldr_bin.h"
+ #include "stub_bin.h"
+@@ -133,7 +136,7 @@ bool wiiVCInternal = false;
+ /**
+  * Update meta.xml.
+  */
+-static void updateMetaXml(void)
++static void __attribute__((unused)) updateMetaXml(void)
+ {
+ 	char filepath[MAXPATHLEN];
+ 	bool dir_argument_exists = strlen(launch_dir);
+@@ -694,6 +697,17 @@ int main(int argc, char **argv)
+ 	memcpy((void*)0x92F00000,kernel_bin,kernel_bin_size);
+ 	DCFlushRange((void*)0x92F00000,kernel_bin_size);
+ 	free(kernel_bin);
++#if RA_ALONE
++	//inject the achievement engine (kernel/ra_engine.h: RA_ENG_BASE)
++	{
++		void *engine_bin = NULL;
++		unsigned int engine_bin_size = 0;
++		unzip_data(engine_zip, engine_zip_size, &engine_bin, &engine_bin_size);
++		memcpy((void*)0x92800000,engine_bin,engine_bin_size);
++		DCFlushRange((void*)0x92800000,engine_bin_size);
++		free(engine_bin);
++	}
++#endif
+ 	//inject kernelboot
+ 	memcpy((void*)0x92FFFE00,kernelboot_bin,kernelboot_bin_size);
+ 	DCFlushRange((void*)0x92FFFE00,kernelboot_bin_size);
+@@ -791,7 +805,7 @@ int main(int argc, char **argv)
+ 	//gprintf("Font: 0x1AFF00 starts with %.4s, 0x1FCF00 with %.4s\n", (char*)0x93100000, (char*)0x93100000 + 0x4D000);
+ 
+ 	// Update meta.xml.
+-	updateMetaXml();
++	//updateMetaXml();   (RA-WiiFi: keep the description the app came with)
+ 
+ 	if(argsboot == false)
+ 	{
+@@ -1214,7 +1228,7 @@ int main(int argc, char **argv)
+ 	 * protocol over USB instead of Slot B. Must run while USB is still up,
+ 	 * i.e. before CloseDevices. Only with RA On (the search can take ~2 s);
+ 	 * the spike build always ran it. */
+-	bool ra_usb_handoff = !isWiiVC && (RA_USB_PROBE || (ncfg->Config & NIN_CFG_RA));
++	bool ra_usb_handoff = !isWiiVC && RA_USB_PROBE;
+ 	if(ra_usb_handoff)
+ 		RA_USBP_Handoff();
+ 
+@@ -1266,7 +1280,8 @@ int main(int argc, char **argv)
+ 		if( STATUS_LOADING == 0xdeadbeef )
+ 			break;
+ 
+-		if(argsboot == false)
++		// (started by a launcher: normally nothing is shown, but show the RA-WiiFi steps)
++		if(argsboot == false || (STATUS_LOADING >= 12 && STATUS_LOADING <= 17))
+ 		{
+ 			PrintInfo();
+ 
+@@ -1391,17 +1406,39 @@ int main(int argc, char **argv)
+ 			 * updates in place; negative = fatal, kernel shuts down after
+ 			 * a few seconds — the message explains exactly what failed. */
+ 			if(STATUS_LOADING == 12)
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: detecting adapter... %35s", " ");
++				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: connecting to Wi-Fi... %27s", " ");
+ 			if(STATUS_LOADING == 13)
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: waiting for adapter (WiFi/login)... %20s", " ");
++				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: waiting for the app on your PC... %16s", " ");
+ 			if(STATUS_LOADING == 14)
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: computing game hash... %33s", " ");
++				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: identifying the game... %26s", " ");
+ 			if(STATUS_LOADING == 15)
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: downloading achievement data... %24s", " ");
+-			if(STATUS_LOADING == 17)   /* adapter parsing the downloaded set (RA_STATUS_PROCESSING) */
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: processing achievement data... %25s", " ");
++				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: loading achievements... %26s", " ");
++			if(STATUS_LOADING == 17)
++			{
++#if RA_ALONE
++				static const char *const ra_why[] = {"part of this app is missing", "can't read this game", "no Wi-Fi", "", "part of this app is missing",
++					"not signed in (open the RA-WiiFi app first)", "no achievements for this version", "the site doesn't answer yet"};
++				PrintFormat(DEFAULT_SIZE, MAROON, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: %s. %s  ", ra_why[STATUS_ERROR & 7],
++					STATUS_ERROR == 7 ? "It keeps trying in the game" : "Playing without achievements");
++#else
++				static const char *const ra_why[] = {"no achievements loaded", "can't read this game", "no Wi-Fi", "PC app not found"};
++				PrintFormat(DEFAULT_SIZE, MAROON, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: %s. %s  ", ra_why[STATUS_ERROR & 3],
++					STATUS_ERROR == 3 ? "It can still connect in the game" : "Playing without achievements");
++#endif
++				if (STATUS_ERROR == 3)
++				{
++					volatile int *d = (volatile int *)0xD3004E00;
++					PrintFormat(DEFAULT_SIZE, MAROON, MENU_POS_X, MENU_POS_Y + 20*17, "Details: %08X / %d %d %d", d[7], d[9], d[10], d[11]);
++				}
++				if (STATUS_ERROR == 2)
++				{
++					// what each Wi-Fi start-up step answered (kernel/ra_net_link.h)
++					volatile int *d = (volatile int *)0xD3004E00;
++					PrintFormat(DEFAULT_SIZE, MAROON, MENU_POS_X, MENU_POS_Y + 20*17, "Details: %d %d / %d %d %d / %d %d / %08X %d", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
++				}
++			}
+ 			if(STATUS_LOADING == 16)
+-				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA: achievements ready! %36s", " ");
++				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*16, "RA-WiiFi: achievements ready! %30s", " ");
+ 			if(STATUS_LOADING == -12)
+ 				PrintFormat(DEFAULT_SIZE, MAROON, MENU_POS_X, MENU_POS_Y + 20*16, "RA: adapter not detected in Slot B! Shutting down");
+ 			if(STATUS_LOADING == -13)
+diff --git a/loader/source/menu.c b/loader/source/menu.c
+index b474889..367eb65 100644
+--- a/loader/source/menu.c
++++ b/loader/source/menu.c
+@@ -1083,13 +1083,12 @@ static const char *const *GetSettingsDescription(const MenuCtx *ctx)
+ 			case 9: {
+ 				// RetroAchievements
+ 				static const char *desc_ra[] = {
+-					"Track RetroAchievements with",
+-					"the ESP32 adapter in Slot B.",
++					"RetroAchievements over Wi-Fi.",
+ 					"",
+-					"When On the adapter is",
+-					"REQUIRED: boot stops if it",
+-					"is missing, offline, or the",
+-					"game is not in the RA DB.",
++					"Open RA-WiiFi on your PC",
++					"before starting a game. If",
++					"it can't be found, the game",
++					"starts without achievements.",
+ 					NULL
+ 				};
+ 				return desc_ra;
+@@ -1453,9 +1452,9 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
+ 					break;
+ 
+ 				case 9:
+-					// RetroAchievements (ESP32 adapter in Slot B)
++					// RetroAchievements (RA-WiiFi)
+ 					ctx->saveSettings = true;
+-					ncfg->Config ^= (NIN_CFG_RA);
++					ncfg->Config ^= (NIN_CFG_RA_OFF);
+ 					ctx->redraw = true;
+ 					break;
+ 
+@@ -1653,7 +1652,7 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
+ 
+ 		// RetroAchievements (ESP32 adapter in Memory Card Slot B).
+ 		PrintFormat(MENU_SIZE, BLACK, MENU_POS_X + 320, SettingY(ListLoopIndex),
+-			    "%-18s:%-4s", "RetroAchievements", (ncfg->Config & (NIN_CFG_RA)) ? "On " : "Off");
++			    "%-18s:%-4s", "RetroAchievements", (ncfg->Config & (NIN_CFG_RA_OFF)) ? "Off" : "On ");
+ 		ListLoopIndex++;
+ 
+ 		// Draw the cursor.
+diff --git a/loader/source/ppc/PADReadGC/source/PADReadGC.c b/loader/source/ppc/PADReadGC/source/PADReadGC.c
+index ca58e3b..a2428e0 100644
+--- a/loader/source/ppc/PADReadGC/source/PADReadGC.c
++++ b/loader/source/ppc/PADReadGC/source/PADReadGC.c
+@@ -1620,6 +1620,15 @@ DoExit:
+ 	/* reset status 1 (DoExit) */
+ 	*RESET_STATUS = 0x1DEA;
+ 	while(*RESET_STATUS == 0x1DEA) ;
++	*(vu32*)0xD3004E60 = 1; //kernel/ra_exit.h
++	/* RA-WiiFi: the stub goes over the game's own code. It is written past the caches, and it only
++	 * clears the L2 cache if that was off: without this the CPU could run what the game had there. */
++	{
++		u32 line;
++		for(line = (u32)stubdest; line < (u32)stubdest + stubsize; line += 32)
++			asm volatile("dcbf 0,%0; sync; dcbi 0,%0; icbi 0,%0" : : "r"(line) : "memory");
++		asm volatile("sync; isync");
++	}
+ 	/* disable dcache and icache */
+ 	disableCaches();
+ 	/* disable memory protection */
+@@ -1630,6 +1639,7 @@ DoExit:
+ 	do {
+ 		*stubdest++ = *stubsrc++;
+ 	} while((stubsize-=4) > 0);
++	*(vu32*)0xD3004E60 = 16;
+ 	/* Allow all IOS IRQs again */
+ 	*(vu32*)0xCD800004 = 0x36;
+ 	/* jump to it */
+diff --git a/resetstub/crt0.S b/resetstub/crt0.S
+index 5d72702..7b8ca23 100644
+--- a/resetstub/crt0.S
++++ b/resetstub/crt0.S
+@@ -45,6 +45,11 @@ _start:
+ #0001 0001 0000 1100 0110 0100
+ #BHT,BTIC,DCFA,DCFI,ICFI,NHR,DPM
+ _setup:
++	lis     r5,0x1300
++	ori     r5,r5,0x4E60
++	li      r6,17
++	stw     r6,0(r5)
++	sync
+ 	lis     r3,0x11
+ 	ori     r3,r3,0xC64	#0x110C64
+ 	mtspr   rHID0,r3
+@@ -119,6 +124,12 @@ _setup:
+ 	isync
+ 	lis     r3,0x8200
+ 	mtspr   1011,r3
++	lis     r5,0x1300
++	ori     r5,r5,0x4E60
++	li      r6,18
++	stw     r6,0(r5)
++	dcbf    0,r5
++	sync
+ 	lis     r3,_init@h
+ 	ori     r3,r3,_init@l
+ 	mtsrr0  r3
+@@ -130,10 +141,30 @@ _setup:
+ .extern _main
+ #TODO - fixup memset
+ _init:
++	lis     r5,0xD300
++	ori     r5,r5,0x4E60
++	li      r6,19
++	stw     r6,0(r5)
++	sync
+ 	bl      __init_registers
+ 	bl      __init_memory
++	lis     r5,0xD300
++	ori     r5,r5,0x4E60
++	li      r6,20
++	stw     r6,0(r5)
++	sync
+ 	bl      __init_syscall
++	lis     r5,0xD300
++	ori     r5,r5,0x4E60
++	li      r6,21
++	stw     r6,0(r5)
++	sync
+ 	bl      __init_sprs
++	lis     r5,0xD300
++	ori     r5,r5,0x4E60
++	li      r6,22
++	stw     r6,0(r5)
++	sync
+ 	lis     r3,__bss_start@h
+ 	ori     r3,r3,__bss_start@l
+ 	li      r4,0
+diff --git a/resetstub/main.c b/resetstub/main.c
+index 703547a..4294d9e 100644
+--- a/resetstub/main.c
++++ b/resetstub/main.c
+@@ -66,11 +66,13 @@ _main(void)
+ 	usbgecko_init();
+ 	usbgecko_printf("_main()\n");
+ #endif
++	*(vu32*)0xD3004E60 = 2; //kernel/ra_exit.h
+ 	sync_before_read((void*)0x93010010, 0x1800);
+ 	_memcpy((void*)0x80001800, (void*)0x93010010, 0x1800);
+ 	sync_after_write((void*)0x80001800, 0x1800);
+ 	if(*(vu32*)0xC0001804 == 0x53545542 && *(vu32*)0xC0001808 == 0x48415858) //stubhaxx
+ 	{
++		*(vu32*)0xD3004E60 = 3;
+ 		__asm(
+ 			"sync ; isync\n"
+ 			"lis %r3, 0x8000\n"
+@@ -82,6 +84,7 @@ _main(void)
+ #if DEBUG
+ 	usbgecko_printf("no loader stub, using internal\n");
+ #endif
++	*(vu32*)0xD3004E60 = 4;
+ 	ios_cleanup();
+ #if DEBUG
+ 	usbgecko_printf("ios_cleanup()\n");

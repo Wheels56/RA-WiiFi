@@ -687,6 +687,38 @@ int rc_parse_operand(rc_operand_t* self, const char** memaddr, rc_parse_state_t*
 void rc_evaluate_operand(rc_typed_value_t* value, const rc_operand_t* self, rc_eval_state_t* eval_state);
 int rc_operator_is_modifying(int oper);
 int rc_memsize_is_float(uint8_t size);
+#ifdef RC_FOLLOW_CHANGES
+/* What rc_evaluate_operand gives for a constant or a whole number in memory; 0 = something else. */
+static inline int rc_plain_operand(const rc_operand_t* op, uint32_t* out) {
+  static const struct { uint8_t shift, ok; uint32_t mask; } S[] = {   /* by RC_MEMSIZE_* */
+    [RC_MEMSIZE_8_BITS] = { 0, 1, 0xFF }, [RC_MEMSIZE_16_BITS] = { 0, 1, 0xFFFF },
+    [RC_MEMSIZE_24_BITS] = { 0, 1, 0xFFFFFF }, [RC_MEMSIZE_32_BITS] = { 0, 1, 0xFFFFFFFF },
+    [RC_MEMSIZE_LOW] = { 0, 1, 15 }, [RC_MEMSIZE_HIGH] = { 4, 1, 15 },
+    [RC_MEMSIZE_BIT_0] = { 0, 1, 1 }, [RC_MEMSIZE_BIT_1] = { 1, 1, 1 }, [RC_MEMSIZE_BIT_2] = { 2, 1, 1 },
+    [RC_MEMSIZE_BIT_3] = { 3, 1, 1 }, [RC_MEMSIZE_BIT_4] = { 4, 1, 1 }, [RC_MEMSIZE_BIT_5] = { 5, 1, 1 },
+    [RC_MEMSIZE_BIT_6] = { 6, 1, 1 }, [RC_MEMSIZE_BIT_7] = { 7, 1, 1 },
+    [RC_MEMSIZE_16_BITS_BE] = { 16, 2, 0 }, [RC_MEMSIZE_24_BITS_BE] = { 8, 2, 0 }, [RC_MEMSIZE_32_BITS_BE] = { 0, 2, 0 }
+  };
+  const rc_memref_value_t* m;
+  uint32_t v;
+
+  if (op->type == RC_OPERAND_CONST) {
+    *out = op->value.num;
+    return 1;
+  }
+  if (op->type != RC_OPERAND_ADDRESS && op->type != RC_OPERAND_DELTA && op->type != RC_OPERAND_PRIOR)
+    return 0;
+  m = &op->value.memref->value;
+  if (m->type != RC_VALUE_TYPE_UNSIGNED || op->size >= sizeof(S) / sizeof(S[0]) || !S[op->size].ok)
+    return 0;
+  v = op->type == RC_OPERAND_ADDRESS || (op->type == RC_OPERAND_DELTA && !m->changed) ? m->value : m->prior;
+  if (S[op->size].ok == 2)   /* big-endian: turned around, then the unused bytes dropped */
+    *out = ((v >> 24) | ((v >> 8) & 0xFF00u) | ((v & 0xFF00u) << 8) | (v << 24)) >> S[op->size].shift;
+  else
+    *out = (v >> S[op->size].shift) & S[op->size].mask;
+  return 1;
+}
+#endif
 int rc_operand_is_float_memref(const rc_operand_t* self);
 int rc_operand_is_float(const rc_operand_t* self);
 int rc_operand_is_recall(const rc_operand_t* self);

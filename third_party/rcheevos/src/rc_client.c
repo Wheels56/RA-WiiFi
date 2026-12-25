@@ -5896,12 +5896,24 @@ int rc_client_is_processing_required(rc_client_t* client)
  * shared work-stealing infra it reuses. */
 static void rc_upd_run(rc_client_t* client, rc_memrefs_t* memrefs, int incr);
 
+#ifdef RC_FOLLOW_CHANGES
+/* The host updates the values itself, from the bytes that changed, and marks the achievements
+ * and leaderboards using a value that changed (GameCube engine: gamecube/engine/gc_update.c). */
+extern uint32_t g_rc_mark;
+extern int gu_client_update(void);
+#endif
+
 static void rc_client_update_memref_values(rc_client_t* client) {
   rc_memrefs_t* memrefs = client->game->runtime.memrefs;
   rc_memref_list_t* memref_list;
   rc_modified_memref_list_t* modified_memref_list;
   int invalidated_memref = 0;
   int64_t _u0 = esp_timer_get_time();
+
+#ifdef RC_FOLLOW_CHANGES
+  if (gu_client_update())
+    return;
+#endif
 
   memref_list = &memrefs->memrefs;
   do {
@@ -6101,9 +6113,11 @@ static void rc_de_build_achievement(rc_client_game_info_t* game, rc_client_achie
     }
   }
 
+#ifndef RC_FOLLOW_CHANGES
   rc_de_collect_condset(trig->requirement, tmp, &n);
   for (cs = trig->alternative; cs != NULL; cs = cs->next)
     rc_de_collect_condset(cs, tmp, &n);
+#endif
 
   if (n == 0 || n >= RC_DE_MAX_DEPS)   /* all-const, or hit the cap -> never skip */
     return;
@@ -6188,6 +6202,16 @@ static int rc_de_should_skip(rc_client_achievement_info_t* ach) {
   uint16_t i;
   uint8_t dep_changed_now = 0;
 
+#ifdef RC_FOLLOW_CHANGES
+  if (ach->followed) {   /* same rule as below; nothing to look for, and no limit on dependencies */
+    dep_changed_now = ach->mark == g_rc_mark;
+    if (dep_changed_now || ach->eval_next || trig->state == RC_TRIGGER_STATE_WAITING) {
+      ach->eval_next = ach->settle == g_rc_mark;
+      return 0;
+    }
+    return 1;
+  }
+#endif
   if (!ach->dep_memrefs)
     return 0;
   if (g_rc_de_force) {
@@ -6284,6 +6308,7 @@ static void rc_de_build_lboard(rc_client_game_info_t* game, rc_client_leaderboar
   if (!l)
     return;
 
+#ifndef RC_FOLLOW_CHANGES
   /* TRIGGERS FIRST (the [0,n_trig) prefix used by the ACTIVE-state skip) */
   rc_de_collect_condset(l->start.requirement, tmp, &n);
   for (cs = l->start.alternative; cs != NULL; cs = cs->next)
@@ -6297,6 +6322,9 @@ static void rc_de_build_lboard(rc_client_game_info_t* game, rc_client_leaderboar
   n_trig = n;
   for (cs = l->value.conditions; cs != NULL; cs = cs->next)
     rc_de_collect_condset(cs, tmp, &n);
+#else
+  n_trig = 0;
+#endif
 
 #ifdef RC_FIXPOINT_SKIP
   lb->no_hits_trig = 1;   /* moving hit counts keep it evaluated, see Fixpoint skip */
@@ -7074,6 +7102,20 @@ static void rc_client_eval_leaderboard_range(rc_client_t* client,
      * ACTIVE (the 47-lb bulk) only the trigger deps/hits matter. Hard
      * exclusions: hit accrual in scope (time-measuring values tick per
      * frame while STARTED) and the Delta-settle frame after a dep change. */
+#ifdef RC_FOLLOW_CHANGES
+    if (g_rc_dirty_eval_enabled && g_rc_lb_dirty_enabled && leaderboard->followed && leaderboard->no_hits_trig &&
+        (lboard->state == RC_LBOARD_STATE_ACTIVE ||
+         (lboard->state == RC_LBOARD_STATE_STARTED && leaderboard->no_hits_value && leaderboard->followed_value))) {
+      const uint8_t due = leaderboard->mark_trig == g_rc_mark ||
+                          (lboard->state != RC_LBOARD_STATE_ACTIVE && leaderboard->mark_value == g_rc_mark);
+      if (!due && !leaderboard->eval_next) {
+        ++g_rc_lb_skipped;
+        continue;
+      }
+      leaderboard->eval_next = leaderboard->settle == g_rc_mark;
+    }
+    else
+#endif
     if (g_rc_dirty_eval_enabled && g_rc_lb_dirty_enabled &&
         leaderboard->dep_memrefs && leaderboard->no_hits_trig &&
         (lboard->state == RC_LBOARD_STATE_ACTIVE ||

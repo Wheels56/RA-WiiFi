@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RC = os.path.abspath(os.path.join(HERE, "..", "..", "third_party", "rcheevos"))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+RC = os.path.join(ROOT, "third_party", "rcheevos")
 
 
 def vcvars() -> str:
@@ -39,6 +40,7 @@ def main() -> int:
     out = os.path.abspath(os.path.join(HERE, "..", "wiira_rc.dll"))
     # clang-cl, not cl: the wii-ra-adapter fork of rcheevos uses GCC atomics (__atomic_*).
     flags = ["/nologo", "/O2", "/MT", "/LD", "/W1", "/utf-8", "-Wno-everything",
+             f'"/clang:-fmacro-prefix-map={ROOT}{os.sep}="',   # (assert() keeps file names: without this PC's folders)
              f'/FI"{os.path.join(HERE, "pc_compat", "wiira_pc.h")}"', "/DRC_DISABLE_LUA", "/DRC_SHARED", "/DRC_HASH_NO_ZIP",
              "/DRC_HASH_NO_ENCRYPTED", "/D_CRT_SECURE_NO_WARNINGS",
              f'/I"{os.path.join(HERE, "pc_compat")}"', f'/I"{os.path.join(RC, "include")}"', f'/I"{os.path.join(RC, "src")}"', f'/I"{RC}"',

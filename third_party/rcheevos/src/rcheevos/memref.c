@@ -1027,6 +1027,28 @@ uint32_t rc_get_modified_memref_value(const rc_modified_memref_t* memref, rc_pee
   }
 #endif
 
+#ifdef RC_FOLLOW_CHANGES
+  /* whole numbers only: the same sums as below, modulo 2^32 whether signed or not */
+  if (memref->modifier_type == RC_OPERATOR_INDIRECT_READ || memref->memref.value.type == RC_VALUE_TYPE_UNSIGNED ||
+      memref->memref.value.type == RC_VALUE_TYPE_SIGNED) {
+    uint32_t a, b;
+    if (rc_plain_operand(&memref->parent, &a) && rc_plain_operand(&memref->modifier, &b)) {
+      switch (memref->modifier_type) {
+        case RC_OPERATOR_INDIRECT_READ: return rc_peek_value(a + b, memref->memref.value.size, peek, ud);
+        case RC_OPERATOR_ADD:
+        case RC_OPERATOR_ADD_ACCUMULATOR: return a + b;
+        case RC_OPERATOR_SUB:
+        case RC_OPERATOR_SUB_ACCUMULATOR: return a - b;
+        case RC_OPERATOR_SUB_PARENT: return b - a;
+        case RC_OPERATOR_AND: return a & b;
+        case RC_OPERATOR_XOR: return a ^ b;
+        case RC_OPERATOR_MULT: return a * b;
+        default: break;
+      }
+    }
+  }
+#endif
+
   rc_evaluate_operand(&value, &memref->parent, NULL);
   rc_evaluate_operand(&modifier, &memref->modifier, NULL);
 

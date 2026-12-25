@@ -9,6 +9,8 @@ USB port. It comes in two versions:
 - **Wii + PC:** the Wii sends game memory over Wi-Fi to an app on a Windows PC, which does the
   RetroAchievements work.
 
+**New in 1.3.0: [GameCube games](#gamecube-games-beta) (beta)**, with or without a PC.
+
 ![RetroAchievements profile showing LEGO Star Wars: The Complete Saga on Wii, with the rich presence "On Real Hardware!"](docs/on_real_hardware.png)
 
 > **Before you try it**
@@ -33,6 +35,14 @@ USB port. It comes in two versions:
 | Other game discs | not tested | not tested |
 | Other games, other regions | not tested | not tested |
 | Wii U (vWii) | not tested, don't try it yet | not tested, don't try it yet |
+
+GameCube (beta), from SD:
+
+| | Without a PC | With a PC |
+| --- | --- | --- |
+| Mario Golf: Toadstool Tour (USA) | works | works |
+| Super Smash Bros. Melee (USA) | works | not tested |
+| Other games, other regions, USB drives, discs | not tested | not tested |
 
 Reports for anything marked "not tested" are very welcome; see [Reporting](#reporting).
 
@@ -151,6 +161,40 @@ The Wii sends the hash of a game you hashed there. For any other game, use **Has
 From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-game GAMEID HASH`,
 `hash FILE.iso` and `run --ip ADDRESS`.
 
+## GameCube games (beta)
+
+GameCube games can't use the cIOS. They run in a changed version of
+[Nintendont](https://github.com/FIX94/Nintendont) instead, so there's no cIOS to install for them. It's a
+beta: only two games have been played with it on a Wii so far, both with unlocks. Please back up any save
+files you care about.
+
+There are two downloads. Pick one: both use the folder `apps/Nintendont_RA`. It sits next to a normal
+Nintendont, which isn't changed.
+
+**Without a PC** (`RA-WiiFi_GameCube_NoPC_Beta`):
+
+1. Unzip it onto the SD card. You also need the RA-WiiFi app from `RA-WiiFi_WiiOnly`, 1.3.0 or newer.
+2. Open **RA-WiiFi** in the Homebrew Channel and sign in under **Tools**, if you haven't yet.
+3. Put your own copies of your games at `/games/<name>/game.iso`, as for any Nintendont.
+4. Open **Nintendont + RA-WiiFi** in the Homebrew Channel and start a game.
+
+**With a PC** (`RA-WiiFi_GameCube_PC_Beta`): the same, but instead of signing in on the Wii, open
+`RA-WiiFi.exe` 1.3.0 (from `RA-WiiFi_WiiPC`) on a PC on the same network before starting the game.
+
+GameCube games don't need to be hashed: Nintendont works the hash out itself. The game starts once its
+achievements have loaded. If something is missing (no Wi-Fi, not signed in, no achievements for that
+game), it starts without them. The [icons](#while-you-play) are the same as for Wii games, and the chime
+plays through the TV. Your progress shows in the **GameCube** tab of both apps.
+
+**Leaving a game** takes a moment longer than in a normal Nintendont: its own way back can get stuck, and
+RA-WiiFi then restarts the loader itself.
+
+If something goes wrong, put an empty file named `ra_gc_report.txt` (without a PC) or `ra_exit.txt` (stuck
+when leaving a game) in the root of the SD card and try again. Nintendont then fills it in, and you can attach
+it to an [issue](../../issues/new). Neither contains your account.
+
+To stop using it, delete `apps/Nintendont_RA`.
+
 ## Undo it
 
 - **Stop using it:** set the game's **Game IOS** back in USB Loader GX. Your other cIOS slots aren't
@@ -176,12 +220,13 @@ From source, `python pc_app\wiira.py` does the same; it also has `login`, `add-g
   your achievements.
 - **Unlocks earned while offline** are lost if the Wii is turned off before it reconnects.
 - **Only one PC app per Wii** (Wii + PC version). The module switches to the newest connection.
+- **GameCube:** some games may show no icons or play no chime. Unlocks don't depend on them.
 
 ## Reporting
 
 Open an [issue](../../issues/new) with:
 
-- the version (Wii-only or Wii + PC) and its release number;
+- the version (Wii-only, Wii + PC, or GameCube with or without a PC) and its release number;
 - the game, its region, and whether it was on SD, USB or disc;
 - your Wii model, and the loader and cIOS slot you used;
 - what you did, what you expected and what happened, including the icons or the disc-slot light.
@@ -231,6 +276,7 @@ over USB, plus RA-WiiFi's own messages for streaming frames.
 - `wii_module/wiionly`: the Wii-only module. It uses memory IOS leaves free (about 2.9 MB).
 - `wii_hasher`: the RA-WiiFi app for the Homebrew Channel, and `wii_hash.py`, the same hash on a PC.
 - `wii_popup`: the frame counter, icons and Wii Remote chime.
+- `gamecube`: the changes to Nintendont, and the part that replaces the PC. How to build it is in its README.
 - `wii_module/feas`: memory and feasibility tests.
 
 ## Build
@@ -257,5 +303,8 @@ The module was built with Arm GNU Toolchain 13.3 (arm-none-eabi).
 - d2x cIOS and cios-lib: davebaol, Waninkoko and others (GPLv2+).
 - [rcheevos](https://github.com/RetroAchievements/rcheevos): RetroAchievements (MIT). The copy in
   `third_party/rcheevos` is modified to use less memory and time on the Wii.
+- [Nintendont](https://github.com/FIX94/Nintendont): FIX94, crediar and others, and
+  [odelot's version](https://github.com/odelot/Nintendont) with RetroAchievements support (GPLv2). RA-WiiFi's
+  changes to it (`gamecube/nintendont-wifi.patch`) are GPLv2 only.
 - [BearSSL](https://bearssl.org/): Thomas Pornin (MIT). [SoftFloat 3e](http://www.jhauser.us/arithmetic/SoftFloat.html):
   John R. Hauser (BSD). [libogc](https://github.com/devkitPro/libogc) / devkitPPC: devkitPro (zlib/GPL).

@@ -1,4 +1,4 @@
-/* The app's screens: Wii (what you've played and earned) and Tools (hashing, sign-in, setup). */
+/* The app's screens: Wii and GameCube (what you've played and earned) and Tools (hashing, sign-in, setup). */
 #ifndef UI_H
 #define UI_H
 enum { UI_A = 1, UI_B = 2, UI_1 = 4, UI_2 = 8, UI_PLUS = 16, UI_MINUS = 32, UI_HOME = 64,
