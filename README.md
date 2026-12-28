@@ -22,7 +22,7 @@ USB port. It comes in two versions:
 >   that always carries some risk. Make a NAND backup with BootMii first, and use an empty slot.
 > - **Casual mode only.** RA-WiiFi isn't approved by RetroAchievements for hardcore. It never sends
 >   hardcore unlocks or leaderboard scores.
-> - **Unofficial.** RA-WiiFi isn't made or endorsed by RetroAchievements or Nintendo.
+> - **Not a Nintendo product.** RA-WiiFi isn't made or endorsed by Nintendo.
 > - **Report problems [here](../../issues), not on RetroAchievements.** Please don't open tickets
 >   there for something that went wrong with RA-WiiFi.
 
