@@ -34,6 +34,7 @@
 #include "gfx.h"
 #include "net.h"
 #include "ra_data.h"
+#include "rebuild.h"
 #include "ui.h"
 #include "../../wii_popup/popup_gct.h"   /* the code file, as words (big-endian like the Wii) */
 
@@ -351,7 +352,7 @@ static const char *ra_status(long ra, long *game)
 
 static void check_games(void)
 {
-	int i, ok = 0;
+	int i, ok = 0, none = 0;
 	printf("Checking %d games with RetroAchievements...\n\n", g_n);
 	for (i = 0; i < g_n; i++) {
 		long game;
@@ -362,9 +363,12 @@ static void check_games(void)
 		printf("  %s v%u  %s", g_tab[i].id, g_tab[i].ver, st);
 		if (game > 0) printf(" %ld", game);
 		printf("\n");
-		if (g_tab[i].ra < 0) break;            /* network trouble: stop here */
+		if (g_tab[i].ra < 0) { g_tab[i].ra = 0; break; }   /* network trouble: stop here */
+		if (!g_tab[i].ra) none++;
 	}
-	printf("\n  %d of %d have achievements on RA.\n", ok, g_n);
+	if (i < g_n) printf("\n  Stopped: RetroAchievements can't be reached. %d of %d games checked, %d have achievements.\n", i, g_n, ok);
+	else printf("\n  %d of %d have achievements on RA.\n", ok, g_n);
+	if (none) printf("  %d not on RA: if you made those copies without the disc's update partition (USB Loader GX leaves it out), \"Hash new games\" can often fix it.\n", none);
 	save_copy();
 	if (save_nand()) printf("  (couldn't update the NAND table)\n");
 	ui_wait();
@@ -464,14 +468,142 @@ static void save_all(int changed)
 	ui_wait();
 }
 
+static void drop_game(entry *e)
+{
+	memmove(e, e + 1, (size_t)(&g_tab[--g_n] - e) * sizeof *e);
+}
+
+/* ---- copies without an update partition (rebuild.h) ---- */
+static void title_of(image *d, char out[41])
+{
+	int i;
+	if (image_read(d, 0x20, out, 40)) out[0] = 0;
+	out[40] = 0;
+	for (i = 0; out[i]; i++) if ((unsigned char)out[i] < 32 || (unsigned char)out[i] > 126) out[i] = ' ';
+	while (i && out[i - 1] == ' ') out[--i] = 0;
+}
+
+/* Their own hash is of no use: RA doesn't know it. The missing part comes from a full copy or a
+ * disc of any game with the same version of it, and the result counts only if RA knows it. A hash
+ * that RA knows already (from the disc) stays. Returns how many lines changed. */
+static int rebuild_games(const game_file *files, uint8_t (*hd)[8], const update *up, int n, int cut, int *failed, int *full)
+{
+	enum { DONE, TODO, UNKNOWN_TO_RA };
+	static uint8_t todo[MAX_FILES];
+	char why[NET_WHY], id[7], h[33], title[41];
+	int i, k, changed = 0, fixed = 0, left = 0, strange = 0, other = 0;
+	entry *e;
+	image d;
+	memset(todo, 0, sizeof todo);
+	printf("\n  %d %s made without the disc's update partition. RetroAchievements needs it to recognise a game.\n", cut, cut == 1 ? "copy was" : "copies were");
+	if (known_load(why)) {
+		printf("  Can't sort that out now: %s Those games are left as they are.\n", why);
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		if (!hd[i][0] || !up[i].missing) continue;
+		memcpy(id, hd[i], 6); id[6] = 0;
+		e = find(id, hd[i][7]);
+		if (e && e->ra <= 0 && (e->ra = known_game(e->hash)) > 0) changed++;
+		if (!e || e->ra <= 0) todo[i] = TODO;
+	}
+	lend_saved();
+	/* k = -1: as it is. A few discs never had (all of) that part */
+	for (k = -1; k < lend_count(); k++)
+		for (i = 0; i < n; i++) {
+			int fits = k < 0 ? !up[i].known : lend_fits(k, &up[i]), r;
+			long ra;
+			if (todo[i] != TODO || !fits) continue;
+			memcpy(id, hd[i], 6); id[6] = 0;
+			if (drives_open(&files[i], &d)) { image_close(&d); (*failed)++; todo[i] = DONE; continue; }
+			title_of(&d, title);
+			printf("  %s v%u  %.40s\n", id, hd[i][7], title);
+			r = k < 0 ? image_ra_hash(&d, h, progress) : lend_hash(k, &d, h, progress);
+			printf("\r");
+			if (r == -2 && k >= 0) { printf("      can't read the saved part\n"); image_close(&d); continue; }
+			if (r) { printf("      failed (%d)\n", r); image_close(&d); (*failed)++; todo[i] = DONE; continue; }
+			ra = known_game(h);
+			if (!ra && fits == 2) {                  /* listed as a version without achievements? */
+				if ((ra = hasher_gameid(h)) < 0) ra = hasher_gameid(h);   /* (one more try) */
+				if (ra < 0) { todo[i] = DONE; (*failed)++; image_close(&d); continue; }   /* (offline: it stays as it was) */
+				if (!ra) todo[i] = UNKNOWN_TO_RA;
+			}
+			if (ra <= 0) { printf("      no match\n"); image_close(&d); continue; }
+			image_close(&d);
+			printf("      %s\n", h);
+			if (ra >= 1000000000) printf("      The right hash, but RetroAchievements doesn't support this version of the game.\n");
+			r = put_game(id, hd[i][7], h);
+			todo[i] = DONE;
+			if (r < 0) { *full = 1; continue; }
+			find(id, hd[i][7])->ra = ra;
+			changed++; fixed++;
+		}
+	/* what's left: a line that's there has the useless hash */
+	for (i = 0; i < n; i++) {
+		if (todo[i] == DONE) continue;
+		memcpy(id, hd[i], 6); id[6] = 0;
+		if ((e = find(id, hd[i][7])) && e->ra <= 0) { drop_game(e); changed++; }
+		if (todo[i] == UNKNOWN_TO_RA) strange++; else if (up[i].known) left++; else other++;
+	}
+	if (fixed) printf("\n  %d of them can be recognised now.\n", fixed);
+	for (i = 0; left && i < n; i++) {              /* the same version together */
+		int shown = 0;
+		if (todo[i] != TODO || !up[i].known) continue;
+		printf("\n  Update partition \"%s\" is missing. Put in the disc of ONE of these games and choose \"Hash the disc\":\n", up[i].name);
+		for (k = i; k < n; k++) {
+			if (todo[k] != TODO || !up[k].known || memcmp(up[k].key, up[i].key, sizeof up[k].key)) continue;
+			todo[k] = k == i ? todo[k] : DONE;
+			if (shown++ < 8) {
+				if (drives_open(&files[k], &d)) title[0] = 0; else title_of(&d, title);
+				image_close(&d);
+				printf("    %.6s  %.40s\n", (const char *)hd[k], title);
+			}
+		}
+		if (shown > 8) printf("    and %d more\n", shown - 8);
+		todo[i] = DONE;
+	}
+	if (other) printf("\n  %d don't say which update partition they had. \"Hash the disc\" with their own discs, or with a few others, can help.\n", other);
+	if (strange) printf("\n  %d still aren't known to RetroAchievements. \"Hash the disc\" with their own discs to be sure.\n", strange);
+	return changed;
+}
+
+/* A disc is in: do games on the drives miss the part it has? Then keep that part */
+static void keep_part(image *disc)
+{
+	static game_file files[MAX_FILES];
+	update u, w;
+	int i, n, need = 0;
+	if (update_look(disc, &u) || u.missing || !u.known) return;
+	drives_usb();
+	n = drives_games(files, MAX_FILES);
+	lend_none();
+	lend_saved();
+	if (lend_has(&u)) return;
+	for (i = 0; i < n; i++) {
+		image d;
+		if (!drives_open(&files[i], &d) && !update_look(&d, &w)) {
+			if (w.missing) need += !w.known || !memcmp(w.key, u.key, sizeof w.key);
+			else if (w.known && !memcmp(w.key, u.key, sizeof w.key)) { image_close(&d); return; }   /* a full copy has it */
+		}
+		image_close(&d);
+	}
+	if (!need) return;
+	printf("  %d of your games may need this disc's update partition (\"%s\"). Saving it (33 MB)...\n", need, u.name);
+	if (lend_save(disc, &u)) printf("  Couldn't save it. Is there room on the SD card?\n");
+	else printf("  Saved. Now choose \"Hash new games\".\n");
+}
+
 /* A rehash only updates: games on a disc or a drive that isn't here stay in the table. */
 static void hash_games(int rehash)
 {
 	static game_file files[MAX_FILES];
 	static char done[MAX_GAMES];                   /* hashed in this run (the same game can be on SD and USB) */
-	int i, n, changed = 0, failed = 0, full = 0;
+	static uint8_t hd[MAX_FILES][8];
+	static update up[MAX_FILES];                   /* does it have its update partition (rebuild.h) */
+	int i, n, changed = 0, failed = 0, full = 0, cut = 0;
 	s32 r;
 	memset(done, 0, sizeof done);
+	lend_none();
 	printf("Looking for games...\n");
 	drives_usb();
 	n = drives_games(files, MAX_FILES);
@@ -479,29 +611,33 @@ static void hash_games(int rehash)
 	for (i = 0; i < n; i++) {
 		image d;
 		entry *e;
-		uint8_t hd[8];
 		char id[7], h[33];
 		const char *name = strrchr(files[i].path, '/');
 		name = name ? name + 1 : files[i].path;
-		if (drives_open(&files[i], &d) || image_read(&d, 0, hd, 8)) {
+		if (drives_open(&files[i], &d) || image_read(&d, 0, hd[i], 8) || update_look(&d, &up[i])) {
 			printf("  %-40.40s can't read\n", name);
 			image_close(&d);
 			failed++;
+			hd[i][0] = 0;
 			continue;
 		}
-		memcpy(id, hd, 6); id[6] = 0;
-		e = find(id, hd[7]);
+		if (up[i].missing) { image_close(&d); cut++; continue; }   /* (after the others: rebuild_games) */
+		lend_game(&files[i], &up[i]);
+		memcpy(id, hd[i], 6); id[6] = 0;
+		e = find(id, hd[i][7]);
 		if (e && (!rehash || done[e - g_tab])) { image_close(&d); continue; }
-		printf("  %s v%u  %-30.30s\n", id, hd[7], name);
+		printf("  %s v%u  %-30.30s\n", id, hd[i][7], name);
 		r = image_ra_hash(&d, h, progress);
 		image_close(&d);
 		if (r) { printf("\r      failed (%d)\n", (int)r); failed++; continue; }
 		printf("\r      %s\n", h);
-		r = put_game(id, hd[7], h);
+		r = put_game(id, hd[i][7], h);
 		if (r > 0) changed++;
 		if (r < 0) full = 1;
-		else done[find(id, hd[7]) - g_tab] = 1;
+		else done[find(id, hd[i][7]) - g_tab] = 1;
 	}
+	if (cut) changed += rebuild_games(files, hd, up, n, cut, &failed, &full);
+	lend_none();
 	if (full) printf("  The table is full (%d games).\n", MAX_GAMES);
 	printf("\n  %d added or changed, %d failed, %d in the table.\n", changed, failed, g_n);
 	save_all(changed);
@@ -529,6 +665,10 @@ static void hash_disc(void)
 	hd[0x5F] = 0;
 	printf("\n  %s v%u  %.60s\n", id, hd[7], hd + 0x20);
 	r = image_ra_hash(&d, h, progress);
+	if (!r) {
+		printf("\r      %s\n\n", h);
+		keep_part(&d);
+	}
 	image_close(&d);
 	disc_stop();
 	if (r) {
@@ -536,7 +676,6 @@ static void hash_disc(void)
 		ui_wait();
 		return;
 	}
-	printf("\r      %s\n\n", h);
 	r = put_game(id, hd[7], h);
 	if (r < 0) printf("  The table is full (%d games).\n", MAX_GAMES);
 	save_all(r > 0);

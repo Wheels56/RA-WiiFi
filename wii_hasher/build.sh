@@ -9,7 +9,7 @@ mkdir -p "$HERE/build" "$OUT"
 CC=$DKP/devkitPPC/bin/powerpc-eabi-gcc
 FL=(-O2 -Wall "-fmacro-prefix-map=$HERE/=" -mrvl -mcpu=750 -meabi -mhard-float -DGEKKO "-I$DKP/libogc/include" "-I$RH" "-I$HERE/../wii_module/wiionly" -DFONT_BIN="\"$HERE/source/font.bin\"")
 OBJ=()
-for f in main drives image ntfs_ro parts setup ciosmap gfx ui ra_data net login; do
+for f in main drives image ntfs_ro parts setup ciosmap gfx ui ra_data net login rebuild; do
   $CC "${FL[@]}" $X -c "$HERE/source/$f.c" -o "$HERE/build/$f.o"; OBJ+=("$HERE/build/$f.o")
 done
 $CC "${FL[@]}" -Wno-all -c "$RH/md5.c" -o "$HERE/build/md5.o"

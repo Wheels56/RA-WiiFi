@@ -9,7 +9,7 @@ typedef int (*read_fn)(void *h, uint64_t off, void *buf, uint32_t n);
 typedef void (*close_fn)(void *h);
 
 #define IMAGE_PIECES 10
-typedef struct {
+typedef struct image {
 	void *h[IMAGE_PIECES];   /* what read and close get, one per piece */
 	int nf;
 	read_fn read;
@@ -19,7 +19,12 @@ typedef struct {
 	uint32_t sec_s;          /* log2 of the WBFS block size */
 	uint16_t *wlba;
 	uint32_t nblk;
+	struct image *lend;      /* 0, or where UPD_LO..UPD_HI is read instead (rebuild.c) */
 } image;
+
+/* the part of the disc that holds the start of the update partition */
+#define UPD_LO 0x50000u
+#define UPD_HI 0x2020000u
 
 /* the pieces, read and split are filled in: read the WBFS block table of game
  * number `slot` (always 0 in a file). 0 = fine */

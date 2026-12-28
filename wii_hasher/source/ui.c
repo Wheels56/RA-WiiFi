@@ -320,8 +320,8 @@ static void draw_games(void)
 
 /* ---- Tools ---- */
 static const struct { const char *name, *what; } tool[TOOLS] = {
-	{ "Hash new games", "Finds the Wii games on your SD card and USB drive that aren't in the table yet, so RetroAchievements can recognise them. Do this after adding games. GameCube games don't need it." },
-	{ "Hash the disc", "Adds the game disc in the drive to the table. You only need to do this once for each disc." },
+	{ "Hash new games", "Finds the Wii games on your SD card and USB drive that aren't in the table yet, so RetroAchievements can recognise them. Do this after adding games. It also repairs games that were copied without the disc's update partition, if it can. GameCube games don't need it." },
+	{ "Hash the disc", "Adds the game disc in the drive to the table. You only need to do this once for each disc. If your copies of other games miss something that this disc has, it saves that too." },
 	{ "Rehash everything", "Works out every game's hash again. Use this if you replaced a game file. It can take several minutes for each game." },
 	{ "Check my games", "Asks RetroAchievements which of the games in the table have achievements." },
 	{ "Sign in", "Signs in to RetroAchievements. Your password is sent once and never saved." },
