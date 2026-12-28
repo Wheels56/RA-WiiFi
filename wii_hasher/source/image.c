@@ -23,6 +23,18 @@ static int raw_read(image *d, uint64_t off, void *buf, uint32_t n)
 int image_read(image *d, uint64_t off, void *buf, uint32_t n)
 {
 	uint8_t *b = buf;
+	if (d->lend && off < UPD_HI && off + n > UPD_LO) {
+		image *own = d->lend;
+		uint32_t before = off < UPD_LO ? (uint32_t)(UPD_LO - off) : 0, in = n - before;
+		int r = 0;
+		if (off + n > UPD_HI) in = (uint32_t)(UPD_HI - off) - before;
+		d->lend = 0;
+		if (before) r = image_read(d, off, b, before);
+		if (!r) r = image_read(own, off + before, b + before, in);
+		if (!r && before + in < n) r = image_read(d, off + before + in, b + before + in, n - before - in);
+		d->lend = own;
+		return r;
+	}
 	if (!d->wbfs) return raw_read(d, off, buf, n);
 	while (n) {
 		uint64_t bs = 1ull << d->sec_s;

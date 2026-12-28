@@ -9,6 +9,8 @@ USB port. It comes in two versions:
 - **Wii + PC:** the Wii sends game memory over Wi-Fi to an app on a Windows PC, which does the
   RetroAchievements work.
 
+**New in 1.3.1:** a fix for games that show as ["not on RA"](#every-game-says-not-on-ra).
+
 **New in 1.3.0: [GameCube games](#gamecube-games-beta) (beta)**, with or without a PC.
 
 ![RetroAchievements profile showing LEGO Star Wars: The Complete Saga on Wii, with the rich presence "On Real Hardware!"](docs/on_real_hardware.png)
@@ -31,7 +33,7 @@ USB port. It comes in two versions:
 | LEGO Star Wars: The Complete Saga (USA), from SD | works | works |
 | Mario Kart Wii (USA), from SD | works | works |
 | Call of Duty: Modern Warfare – Reflex Edition (USA), from disc | works | not tested |
-| Games on a USB drive | not tested on a Wii | not tested |
+| Games on a USB drive (FAT32) | connects (two games) | not tested |
 | Other game discs | not tested | not tested |
 | Other games, other regions | not tested | not tested |
 | Wii U (vWii) | not tested, don't try it yet | not tested, don't try it yet |
@@ -118,7 +120,24 @@ Modern Warfare – Reflex Edition so far; a game without the functions it needs 
   cIOS, so achievements don't work from there.
 
 USB and disc support has been tested in Dolphin and with drive images. On a Wii, one game has been hashed
-and played from disc (Call of Duty: Modern Warfare – Reflex Edition). USB drives haven't been tested on a Wii yet.
+and played from disc (Call of Duty: Modern Warfare – Reflex Edition), and two games have been played from a FAT32
+USB drive.
+
+#### Every game says "not on RA"
+
+RetroAchievements recognises a Wii game partly by the disc's update partition. Many tools can leave it
+out of their copies, and USB Loader GX does so by default. From version 1.3.1, **Hash new games**
+repairs this if it can:
+
+- Many games have the same update partition, so the app takes the missing part from another game on your
+  drives that still has it.
+- If none does, it lists which games need the same one. Put in the disc of any one of them, choose
+  **Hash the disc**, then **Hash new games** again. This keeps 33 MB per update partition in
+  `/rawifi/update`.
+- A repaired hash is only used if RetroAchievements knows it. Your game files aren't changed.
+
+This needs an internet connection. For new copies, keep every partition (in USB Loader GX, the
+**Install Partitions** setting).
 
 ### The code files
 
